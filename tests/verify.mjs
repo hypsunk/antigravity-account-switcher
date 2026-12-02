@@ -556,6 +556,7 @@ async function main() {
       assert.ok(/\.ag-as-seg\s*\{[^}]*background:\s*transparent\s*!important/s.test(uiSrc), 'Missing background: transparent !important on .ag-as-seg');
       assert.equal(uiSrc.includes("role: 'menuitem'"), false, 'ui-client.js still assigns role: menuitem');
       assert.ok(uiSrc.includes('box-shadow: none !important'), 'Missing box-shadow: none !important on .ag-as-row-main');
+      assert.ok(uiSrc.includes('prevScrollTop') && uiSrc.includes('listEl.scrollTop = prevScrollTop'), 'Missing popover list scrollTop preservation across re-renders');
       assert.ok(uiSrc.includes('ag-as-q-tag') && uiSrc.includes("'5h'") && uiSrc.includes("'7d'"), 'Missing tiny 5h/7d tags');
       assert.ok(uiSrc.includes('state.isSwitching = false'), 'Missing state.isSwitching = false reset');
       assert.ok(uiSrc.includes('__agAccountSwitcherOnUpdate'), 'Missing live push handler');
@@ -796,8 +797,22 @@ async function main() {
           if (!domCheck.isHost) continue;
 
           // Verify .ag-as-row-main stays transparent with no nested box-shadow on :hover
+          // and .ag-as-list preserves scrollTop across re-renders
           let rowMainHover = { bg: null, shadow: null };
+          let scrollPreserved = { testable: false, before: 0, after: 0 };
           try {
+            scrollPreserved = await session.evaluate(`(async () => {
+              const list = document.querySelector('#ag-as-popover .ag-as-list');
+              if (!list || list.scrollHeight <= list.clientHeight + 4) {
+                return { testable: false, before: 0, after: 0 };
+              }
+              const target = Math.min(48, list.scrollHeight - list.clientHeight);
+              list.scrollTop = target;
+              const before = list.scrollTop;
+              await window.__agAccountSwitcherUi.refresh();
+              const listAfter = document.querySelector('#ag-as-popover .ag-as-list');
+              return { testable: true, before, after: listAfter ? listAfter.scrollTop : -1 };
+            })()`, true, 5000);
             await session.send('DOM.enable', {}, 4000);
             await session.send('CSS.enable', {}, 4000);
             const doc = await session.send('DOM.getDocument', { depth: 3 }, 4000);
@@ -830,6 +845,9 @@ async function main() {
           const popoverClosed = await session.evaluate("!document.getElementById('ag-as-popover')");
           assert.equal(rowMainHover.bg, 'rgba(0, 0, 0, 0)', `Hovered .ag-as-row-main bg not transparent: ${rowMainHover.bg}`);
           assert.equal(rowMainHover.shadow, 'none', `Hovered .ag-as-row-main has unexpected boxShadow: ${rowMainHover.shadow}`);
+          if (scrollPreserved.testable) {
+            assert.equal(scrollPreserved.after, scrollPreserved.before, `Popover scrollTop reset on re-render (before=${scrollPreserved.before}, after=${scrollPreserved.after})`);
+          }
           domCheck.popoverClosed = popoverClosed;
           verifiedHostCount += 1;
           assert.equal(domCheck.mounted, true, 'Footer not mounted in host');

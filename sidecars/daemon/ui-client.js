@@ -1655,6 +1655,9 @@
       (document.body || document.documentElement).appendChild(popoverEl);
     }
 
+    const prevList = popoverEl ? popoverEl.querySelector('.ag-as-list') : null;
+    const prevScrollTop = prevList ? prevList.scrollTop : 0;
+
     popoverEl.textContent = '';
 
     // Header
@@ -1850,6 +1853,9 @@
     popoverEl.appendChild(listEl);
 
     positionPopover();
+    if (prevScrollTop > 0) {
+      listEl.scrollTop = prevScrollTop;
+    }
   }
 
   // =========================================================================
