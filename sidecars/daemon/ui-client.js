@@ -91,6 +91,49 @@
     ]);
   }
 
+  function liveRefreshIconSvg(size) {
+    return createSvg(size || 11.5, size || 11.5, [
+      { tag: 'path', attrs: { d: 'M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8' } },
+      { tag: 'path', attrs: { d: 'M21 3v5h-5' } },
+      { tag: 'path', attrs: { d: 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16' } },
+      { tag: 'path', attrs: { d: 'M3 21v-5h5' } },
+    ]);
+  }
+
+  function gripIconSvg(size) {
+    return createSvg(
+      size || 12,
+      size || 12,
+      [
+        { tag: 'circle', attrs: { cx: '9', cy: '6', r: '1.35', fill: 'currentColor', stroke: 'none' } },
+        { tag: 'circle', attrs: { cx: '15', cy: '6', r: '1.35', fill: 'currentColor', stroke: 'none' } },
+        { tag: 'circle', attrs: { cx: '9', cy: '12', r: '1.35', fill: 'currentColor', stroke: 'none' } },
+        { tag: 'circle', attrs: { cx: '15', cy: '12', r: '1.35', fill: 'currentColor', stroke: 'none' } },
+        { tag: 'circle', attrs: { cx: '9', cy: '18', r: '1.35', fill: 'currentColor', stroke: 'none' } },
+        { tag: 'circle', attrs: { cx: '15', cy: '18', r: '1.35', fill: 'currentColor', stroke: 'none' } },
+      ],
+      { 'stroke-width': '0' }
+    );
+  }
+
+  function chevronUpSvg(size) {
+    return createSvg(
+      size || 10,
+      size || 10,
+      [{ tag: 'polyline', attrs: { points: '18 15 12 9 6 15' } }],
+      { 'stroke-width': '2.2' }
+    );
+  }
+
+  function chevronDownSvg(size) {
+    return createSvg(
+      size || 10,
+      size || 10,
+      [{ tag: 'polyline', attrs: { points: '6 9 12 15 18 9' } }],
+      { 'stroke-width': '2.2' }
+    );
+  }
+
   // =========================================================================
   // RPC BRIDGE & LIVE PUSH HANDLER
   // =========================================================================
@@ -123,6 +166,13 @@
       }
     }
     if (data && data.ok && Array.isArray(data.accounts)) {
+      if (isDragActive()) {
+        deferredPushUpdate = data;
+        return;
+      }
+      if (reorderInFlight) {
+        return;
+      }
       const nextActiveId = data.activeId || null;
       if (state.activeId && nextActiveId && nextActiveId !== state.activeId) {
         state.liveQuota = null;
@@ -172,7 +222,7 @@
       return { ok: false, error: 'RPC bağlantısı hazır değil' };
     }
     const id = `ag_as_${++rpcSeq}_${Date.now().toString(36)}`;
-    const timeoutMs = action === 'switch-account' ? 45000 : 15000;
+    const timeoutMs = action === 'refresh-live' ? 90000 : action === 'switch-account' ? 45000 : 15000;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingRpc.delete(id);
@@ -199,6 +249,7 @@
     liveQuota: null, // { quota5h, quotaWeekly, reset5h, resetWeekly, updatedAtMs }
     loading: true,
     isRefreshing: false,
+    isLiveRefreshing: false,
     isSwitching: false,
     switchingTargetId: null,
     popoverOpen: false,
@@ -223,6 +274,19 @@
   let livePollInFlight = false;
   let lastFooterClockSig = '';
   let lastPopoverClockSig = '';
+  let reorderInFlight = false;
+  let reorderFlushPromise = null;
+  let pendingReorderIds = null;
+  let reorderRollbackAccounts = null;
+  let dragState = null;
+  let dragAutoScrollRaf = 0;
+  let deferredPushUpdate = null;
+  let suppressRowClickUntil = 0;
+  let suppressOutsideClickUntil = 0;
+
+  function isDragActive() {
+    return Boolean(dragState && dragState.active);
+  }
 
   // Mounted DOM references
   let footerContainer = null;
@@ -488,7 +552,7 @@
 
     if (changed) {
       updateFooterContent();
-      if (state.popoverOpen && !state.editingAccountId) {
+      if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
         renderPopover();
       }
     }
@@ -614,7 +678,7 @@
       lastFooterClockSig = sigs.fSig;
       updateFooterContent();
     }
-    if (state.popoverOpen && !state.editingAccountId && sigs.pSig !== lastPopoverClockSig) {
+    if (state.popoverOpen && !state.editingAccountId && !isDragActive() && sigs.pSig !== lastPopoverClockSig) {
       lastPopoverClockSig = sigs.pSig;
       renderPopover();
     } else if (!state.popoverOpen) {
@@ -894,7 +958,7 @@
       z-index: 99999;
       display: flex;
       flex-direction: column;
-      width: 324px;
+      width: 356px;
       max-width: calc(100vw - 16px);
       background: var(--ag-cs-popover-bg, var(--popover, var(--card, #1B1D25)));
       backdrop-filter: blur(12px);
@@ -980,6 +1044,59 @@
       animation: agAsSpin 480ms linear infinite;
     }
 
+    #${POPOVER_ID} .ag-as-head-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    #${POPOVER_ID} .ag-as-live-btn {
+      appearance: none;
+      border: 0 !important;
+      background: transparent !important;
+      background-color: transparent !important;
+      box-shadow: none !important;
+      outline: none;
+      color: var(--muted-foreground, #8E91A1);
+      height: 22px;
+      padding: 0 6px;
+      margin: 0;
+      border-radius: var(--ag-cs-r-sm, 4px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      cursor: pointer;
+      flex-shrink: 0;
+      font-family: var(--font-sans, 'Google Sans Flex', 'Google Sans', 'Inter', 'Segoe UI', system-ui, sans-serif);
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1;
+      opacity: 0.78;
+      transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-live-btn:hover:not(:disabled) {
+      opacity: 1;
+      background-color: var(--_sv, rgba(255, 255, 255, 0.06)) !important;
+      color: var(--foreground, #F2F2F5) !important;
+    }
+
+    #${POPOVER_ID} .ag-as-live-btn:focus-visible {
+      outline: 1.5px solid var(--primary, #669DF6);
+      outline-offset: -1px;
+    }
+
+    #${POPOVER_ID} .ag-as-live-btn:disabled {
+      cursor: progress;
+      opacity: 0.85;
+    }
+
+    #${POPOVER_ID} .ag-as-live-btn.is-spinning svg {
+      animation: agAsSpin 650ms linear infinite;
+    }
+
     #${POPOVER_ID} .ag-as-table-head {
       display: grid;
       grid-template-columns: minmax(0, 1fr) 54px 54px 24px;
@@ -993,6 +1110,11 @@
       color: var(--muted-foreground, #8E91A1);
       opacity: 0.78;
       user-select: none;
+    }
+
+    #${POPOVER_ID} .ag-as-table-head.is-reorderable {
+      grid-template-columns: 16px minmax(0, 1fr) 54px 54px 42px;
+      padding: 2px 14px 4px 8px;
     }
 
     #${POPOVER_ID} .ag-as-table-head-num {
@@ -1032,7 +1154,12 @@
       gap: 6px;
       border-radius: var(--ag-cs-r-md, 6px);
       padding: 6px 4px 6px 10px;
-      transition: background-color 110ms ease;
+      transition: background-color 110ms ease, opacity 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-reorderable {
+      grid-template-columns: 16px minmax(0, 1fr) 54px 54px 42px;
+      padding: 6px 4px 6px 8px;
     }
 
     #${POPOVER_ID} .ag-as-row.is-active {
@@ -1058,6 +1185,98 @@
       opacity: 0.48;
     }
 
+    #${POPOVER_ID}.is-dragging-list {
+      user-select: none;
+      cursor: grabbing;
+    }
+
+    #${POPOVER_ID}.is-dragging-list .ag-as-row:not(.is-active):hover {
+      background: transparent;
+    }
+
+    #${POPOVER_ID}.is-dragging-list .ag-as-drag-handle,
+    #${POPOVER_ID}.is-dragging-list .ag-as-row-main {
+      cursor: grabbing !important;
+    }
+
+    #${POPOVER_ID}.is-dragging-list .ag-as-move-group {
+      opacity: 0 !important;
+      pointer-events: none;
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-dragging {
+      opacity: 0.42;
+      background: var(--_sv, rgba(255, 255, 255, 0.055));
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-drop-before::after,
+    #${POPOVER_ID} .ag-as-row.is-drop-after::after {
+      content: '';
+      position: absolute;
+      left: 6px;
+      right: 6px;
+      height: 2px;
+      border-radius: 999px;
+      background: var(--primary, #669DF6);
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-drop-before::after {
+      top: -1px;
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-drop-after::after {
+      bottom: -1px;
+    }
+
+    #${POPOVER_ID} .ag-as-drag-handle {
+      appearance: none;
+      border: 0 !important;
+      background: transparent !important;
+      background-color: transparent !important;
+      box-shadow: none !important;
+      outline: none;
+      color: var(--muted-foreground, #8E91A1);
+      width: 16px;
+      height: 22px;
+      padding: 0;
+      margin: 0;
+      border-radius: var(--ag-cs-r-sm, 4px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: grab;
+      flex-shrink: 0;
+      opacity: 0.34;
+      touch-action: none;
+      transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-row:hover .ag-as-drag-handle,
+    #${POPOVER_ID} .ag-as-row:focus-within .ag-as-drag-handle,
+    #${POPOVER_ID} .ag-as-drag-handle:focus-visible {
+      opacity: 0.85;
+    }
+
+    #${POPOVER_ID} .ag-as-drag-handle:hover:not(:disabled) {
+      opacity: 1 !important;
+      background-color: var(--_sv, rgba(255, 255, 255, 0.06)) !important;
+      color: var(--foreground, #F2F2F5) !important;
+    }
+
+    #${POPOVER_ID} .ag-as-drag-handle:focus-visible {
+      outline: 1.5px solid var(--primary, #669DF6);
+      outline-offset: -1px;
+      opacity: 1 !important;
+    }
+
+    #${POPOVER_ID} .ag-as-drag-handle:disabled {
+      opacity: 0.16;
+      cursor: default;
+      pointer-events: none;
+    }
+
     #${POPOVER_ID} .ag-as-row .ag-as-row-main,
     #${POPOVER_ID} .ag-as-row .ag-as-row-main:hover,
     #${POPOVER_ID} .ag-as-row .ag-as-row-main:focus,
@@ -1077,6 +1296,14 @@
       cursor: pointer;
       outline: none;
       color: var(--secondary-foreground, #C4C4CE);
+      user-select: none;
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-reorderable .ag-as-row-main,
+    #${POPOVER_ID} .ag-as-row.is-reorderable .ag-as-row-main:hover,
+    #${POPOVER_ID} .ag-as-row.is-reorderable .ag-as-row-main:focus,
+    #${POPOVER_ID} .ag-as-row.is-reorderable .ag-as-row-main:active {
+      grid-column: 2 / 5;
     }
 
     #${POPOVER_ID} .ag-as-row.is-active .ag-as-row-main {
@@ -1160,6 +1387,70 @@
       font-size: 12px;
       font-weight: 500;
       outline: none;
+      user-select: text;
+    }
+
+    #${POPOVER_ID} .ag-as-row-actions {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 2px;
+      justify-self: end;
+      flex-shrink: 0;
+    }
+
+    #${POPOVER_ID} .ag-as-move-group {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0;
+      width: 18px;
+      height: 22px;
+      flex-shrink: 0;
+      opacity: 0;
+      transition: opacity 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-row:hover .ag-as-move-group,
+    #${POPOVER_ID} .ag-as-row:focus-within .ag-as-move-group {
+      opacity: 0.9;
+    }
+
+    #${POPOVER_ID} .ag-as-move-btn {
+      appearance: none;
+      border: 0 !important;
+      background: transparent !important;
+      background-color: transparent !important;
+      box-shadow: none !important;
+      outline: none;
+      color: var(--muted-foreground, #8E91A1);
+      width: 16px;
+      height: 11px;
+      padding: 0;
+      margin: 0;
+      border-radius: 3px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 110ms ease, color 110ms ease, opacity 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-move-btn:hover:not(:disabled) {
+      background-color: var(--_ss, rgba(255, 255, 255, 0.08)) !important;
+      color: var(--foreground, #F2F2F5) !important;
+    }
+
+    #${POPOVER_ID} .ag-as-move-btn:focus-visible {
+      outline: 1.5px solid var(--primary, #669DF6);
+      outline-offset: -1px;
+    }
+
+    #${POPOVER_ID} .ag-as-move-btn:disabled {
+      opacity: 0.22;
+      cursor: default;
     }
 
     #${POPOVER_ID} .ag-as-edit-btn {
@@ -1179,6 +1470,11 @@
       flex-shrink: 0;
       opacity: 0.45;
       transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-edit-btn:focus-visible {
+      outline: 1.5px solid var(--primary, #669DF6);
+      outline-offset: -1px;
     }
 
     #${POPOVER_ID} .ag-as-row:hover .ag-as-edit-btn,
@@ -1532,7 +1828,7 @@
     const rect = anchor.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return;
     const margin = 8;
-    const popWidth = Math.min(324, Math.max(160, window.innerWidth - margin * 2));
+    const popWidth = Math.min(356, Math.max(160, window.innerWidth - margin * 2));
 
     if (collapsed) {
       const desiredLeft = rect.right + 8;
@@ -1552,6 +1848,7 @@
   }
 
   function closePopover() {
+    cancelDrag({ skipDeferred: true });
     if (!state.popoverOpen) return;
     state.popoverOpen = false;
     state.editingAccountId = null;
@@ -1582,6 +1879,13 @@
       const res = await rpcCall('list-accounts', {});
       if (destroyed) return;
       if (res && res.ok) {
+        if (isDragActive()) {
+          deferredPushUpdate = res;
+          return;
+        }
+        if (reorderInFlight) {
+          return;
+        }
         const nextActiveId = res.activeId || null;
         if (state.activeId && nextActiveId && nextActiveId !== state.activeId) {
           state.liveQuota = null;
@@ -1612,11 +1916,18 @@
       const res = await rpcCall('refresh-cache', {});
       if (destroyed) return;
       if (res && res.ok && Array.isArray(res.accounts)) {
+        if (isDragActive()) {
+          deferredPushUpdate = res;
+          showToast('Kota önbelleği yenilendi', 'info', 2000);
+          return;
+        }
         const nextActiveId = res.activeId || state.activeId;
         if (state.activeId && nextActiveId && nextActiveId !== state.activeId) {
           state.liveQuota = null;
         }
-        state.accounts = res.accounts;
+        if (!reorderInFlight) {
+          state.accounts = res.accounts;
+        }
         state.activeId = nextActiveId;
         state.loading = false;
         syncFromPulseShadowDom();
@@ -1637,6 +1948,58 @@
     }
   }
 
+  async function handleRefreshLive() {
+    if (destroyed || state.isLiveRefreshing || state.isSwitching) return;
+    state.isLiveRefreshing = true;
+    if (state.popoverOpen && !state.editingAccountId && !isDragActive()) renderPopover();
+    showToast('Canlı kotalar yenileniyor...', 'info', 0);
+    try {
+      const res = await rpcCall('refresh-live', {});
+      if (destroyed) return;
+      if (res && Array.isArray(res.accounts)) {
+        if (isDragActive()) {
+          deferredPushUpdate = res;
+        } else {
+          const nextActiveId = res.activeId || state.activeId;
+          if (!reorderInFlight) {
+            state.accounts = res.accounts;
+          }
+          state.activeId = nextActiveId;
+          state.liveQuota = null;
+          state.loading = false;
+          syncFromPulseShadowDom();
+          updateFooterContent();
+          if (state.popoverOpen && !state.editingAccountId) renderPopover();
+        }
+      }
+      if (res && res.ok) {
+        const count = Number(res.refreshedCount) || 0;
+        const cached = Number(res.cachedCount) || 0;
+        const failed = Number(res.failedCount) || 0;
+        const msg =
+          failed > 0
+            ? `Canlı yenilendi: ${count} başarılı, ${failed} başarısız`
+            : count > 0
+              ? `${count} hesabın kotası canlı yenilendi`
+              : cached > 0
+                ? 'Kotalar zaten güncel (<1 dk)'
+                : 'Canlı kotalar güncel';
+        showToast(msg, 'info', 2600);
+      } else {
+        showToast(res?.error || 'Canlı kota yenilenemedi', 'error', 3600);
+      }
+    } catch (err) {
+      if (!destroyed) {
+        showToast(err?.message || 'Canlı kota yenileme hatası', 'error', 3600);
+      }
+    } finally {
+      state.isLiveRefreshing = false;
+      if (!destroyed && state.popoverOpen && !state.editingAccountId && !isDragActive()) {
+        renderPopover();
+      }
+    }
+  }
+
   async function commitLabelEdit(accountId, rawValue, sessionId) {
     if (state.editingAccountId !== accountId) return;
     if (typeof sessionId === 'number' && state.editingSessionId !== sessionId) return;
@@ -1650,10 +2013,17 @@
       const res = await rpcCall('set-label', { accountId, label: trimmed });
       if (destroyed) return;
       if (res && res.ok) {
-        if (Array.isArray(res.accounts)) state.accounts = res.accounts;
+        if (Array.isArray(res.accounts) && !reorderInFlight && !isDragActive()) {
+          state.accounts = res.accounts;
+        } else if (Array.isArray(res.accounts)) {
+          const updated = res.accounts.find((a) => a.id === accountId);
+          if (updated) {
+            state.accounts = state.accounts.map((a) => (a.id === accountId ? { ...a, label: updated.label, hasCustomLabel: updated.hasCustomLabel } : a));
+          }
+        }
         if (res.activeId) state.activeId = res.activeId;
         updateFooterContent();
-        if (state.popoverOpen && !state.editingAccountId) renderPopover();
+        if (state.popoverOpen && !state.editingAccountId && !isDragActive()) renderPopover();
       } else {
         showToast(res?.error || 'Etiket kaydedilemedi', 'error');
       }
@@ -1724,7 +2094,394 @@
     }
   }
 
-  function renderPopover() {
+  // =========================================================================
+  // ACCOUNT REORDERING (OPTIMISTIC + COALESCED RPC + POINTER DRAG & DROP)
+  // =========================================================================
+  function buildReorderedAccounts(accounts, nextIds) {
+    if (!Array.isArray(accounts) || !accounts.length) return [];
+    if (!Array.isArray(nextIds) || !nextIds.length) return accounts.slice();
+    const byId = new Map();
+    for (const acc of accounts) {
+      if (acc && typeof acc.id === 'string') byId.set(acc.id, acc);
+    }
+    const ordered = [];
+    const seen = new Set();
+    for (const rawId of nextIds) {
+      if (typeof rawId !== 'string' || seen.has(rawId)) continue;
+      const item = byId.get(rawId);
+      if (item) {
+        seen.add(rawId);
+        ordered.push(item);
+      }
+    }
+    for (const acc of accounts) {
+      if (acc && !seen.has(acc.id)) {
+        seen.add(acc.id);
+        ordered.push(acc);
+      }
+    }
+    return ordered;
+  }
+
+  function isSameAccountOrder(listA, listB) {
+    if (!Array.isArray(listA) || !Array.isArray(listB) || listA.length !== listB.length) return false;
+    for (let i = 0; i < listA.length; i += 1) {
+      if (listA[i]?.id !== listB[i]?.id) return false;
+    }
+    return true;
+  }
+
+  function flushReorderQueue() {
+    if (reorderFlushPromise) return reorderFlushPromise;
+    reorderInFlight = true;
+    reorderFlushPromise = (async () => {
+      let lastResult = { ok: true, accounts: state.accounts };
+      try {
+        while (!destroyed && pendingReorderIds) {
+          const idsToSend = pendingReorderIds;
+          pendingReorderIds = null;
+          try {
+            const res = await rpcCall('reorder-accounts', { accountIds: idsToSend });
+            if (destroyed) return { ok: false, error: 'UI destroyed' };
+            lastResult = res || { ok: false, error: 'Hesap sırası kaydedilemedi' };
+            if (res && res.ok) {
+              const confirmedAccounts = Array.isArray(res.accounts)
+                ? res.accounts
+                : buildReorderedAccounts(state.accounts, idsToSend);
+              reorderRollbackAccounts = confirmedAccounts.slice();
+              if (!pendingReorderIds && !isDragActive()) {
+                state.accounts = confirmedAccounts;
+                if (res.activeId) state.activeId = res.activeId;
+                updateFooterContent();
+                if (state.popoverOpen && !state.editingAccountId) {
+                  renderPopover();
+                }
+              }
+            } else {
+              pendingReorderIds = null;
+              if (Array.isArray(reorderRollbackAccounts)) {
+                state.accounts = reorderRollbackAccounts.slice();
+              }
+              updateFooterContent();
+              if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
+                renderPopover();
+              }
+              showToast(res?.error || 'Hesap sırası kaydedilemedi', 'error', 3600);
+              break;
+            }
+          } catch (err) {
+            if (destroyed) return { ok: false, error: 'UI destroyed' };
+            lastResult = { ok: false, error: err?.message || 'Hesap sırası kaydedilemedi' };
+            pendingReorderIds = null;
+            if (Array.isArray(reorderRollbackAccounts)) {
+              state.accounts = reorderRollbackAccounts.slice();
+            }
+            updateFooterContent();
+            if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
+              renderPopover();
+            }
+            showToast(err?.message || 'Hesap sırası kaydedilemedi', 'error', 3600);
+            break;
+          }
+        }
+      } finally {
+        reorderInFlight = false;
+        reorderRollbackAccounts = null;
+        reorderFlushPromise = null;
+      }
+      return lastResult;
+    })();
+    return reorderFlushPromise;
+  }
+
+  function commitAccountOrder(nextIds, focusSpec) {
+    if (destroyed) return Promise.resolve({ ok: false, error: 'UI destroyed' });
+    if (!Array.isArray(nextIds) || state.accounts.length < 2) {
+      return Promise.resolve({ ok: false, error: 'Sıralanacak yeterli hesap yok' });
+    }
+    const nextAccounts = buildReorderedAccounts(state.accounts, nextIds);
+    if (isSameAccountOrder(state.accounts, nextAccounts)) {
+      return Promise.resolve({ ok: true, unchanged: true, accounts: state.accounts });
+    }
+    if (!reorderInFlight) {
+      reorderRollbackAccounts = state.accounts.slice();
+    }
+    state.accounts = nextAccounts;
+    pendingReorderIds = nextAccounts.map((a) => a.id);
+    deferredPushUpdate = null;
+    if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
+      renderPopover(focusSpec);
+    }
+    return flushReorderQueue();
+  }
+
+  function moveAccountByDelta(accountId, delta, focusSpec) {
+    if (destroyed || state.editingAccountId || state.isSwitching || state.accounts.length < 2) {
+      return Promise.resolve({ ok: false, unchanged: true });
+    }
+    const idx = state.accounts.findIndex((a) => a.id === accountId);
+    if (idx === -1) return Promise.resolve({ ok: false, unchanged: true });
+    const step = Number(delta) || 0;
+    const targetIdx = Math.max(0, Math.min(state.accounts.length - 1, idx + step));
+    if (targetIdx === idx) return Promise.resolve({ ok: true, unchanged: true });
+    const ids = state.accounts.map((a) => a.id);
+    const [moved] = ids.splice(idx, 1);
+    ids.splice(targetIdx, 0, moved);
+    return commitAccountOrder(ids, focusSpec);
+  }
+
+  function moveAccountToEdge(accountId, toEnd, focusSpec) {
+    if (destroyed || state.editingAccountId || state.isSwitching || state.accounts.length < 2) {
+      return Promise.resolve({ ok: false, unchanged: true });
+    }
+    const idx = state.accounts.findIndex((a) => a.id === accountId);
+    if (idx === -1) return Promise.resolve({ ok: false, unchanged: true });
+    const targetIdx = toEnd ? state.accounts.length - 1 : 0;
+    if (targetIdx === idx) return Promise.resolve({ ok: true, unchanged: true });
+    const ids = state.accounts.map((a) => a.id);
+    const [moved] = ids.splice(idx, 1);
+    ids.splice(targetIdx, 0, moved);
+    return commitAccountOrder(ids, focusSpec);
+  }
+
+  function clearDropIndicators(listEl) {
+    const scope = listEl || (popoverEl ? popoverEl.querySelector('.ag-as-list') : null);
+    if (!scope) return;
+    const rows = scope.querySelectorAll('.ag-as-row');
+    for (const r of rows) {
+      r.classList.remove('is-drop-before', 'is-drop-after');
+    }
+  }
+
+  function updateDragDropTarget(clientY) {
+    if (!dragState || !dragState.listEl) return;
+    const rows = Array.from(dragState.listEl.querySelectorAll('.ag-as-row'));
+    for (const r of rows) {
+      r.classList.remove('is-drop-before', 'is-drop-after');
+    }
+    let insertIdx = rows.length;
+    for (let i = 0; i < rows.length; i += 1) {
+      const rect = rows[i].getBoundingClientRect();
+      const midY = rect.top + rect.height / 2;
+      if (clientY < midY) {
+        insertIdx = i;
+        break;
+      }
+    }
+    dragState.insertIdx = insertIdx;
+    if (insertIdx !== dragState.fromIdx && insertIdx !== dragState.fromIdx + 1) {
+      if (insertIdx < rows.length) {
+        rows[insertIdx].classList.add('is-drop-before');
+      } else if (rows.length > 0) {
+        rows[rows.length - 1].classList.add('is-drop-after');
+      }
+    }
+  }
+
+  function runDragAutoScroll() {
+    dragAutoScrollRaf = 0;
+    if (!dragState || !dragState.active || !dragState.listEl) return;
+    const listEl = dragState.listEl;
+    const rect = listEl.getBoundingClientRect();
+    const edgePx = 28;
+    let delta = 0;
+    if (dragState.lastY < rect.top + edgePx && listEl.scrollTop > 0) {
+      delta = -Math.max(2, Math.round(((rect.top + edgePx - dragState.lastY) / edgePx) * 7));
+    } else if (
+      dragState.lastY > rect.bottom - edgePx &&
+      listEl.scrollTop + listEl.clientHeight < listEl.scrollHeight
+    ) {
+      delta = Math.max(2, Math.round(((dragState.lastY - (rect.bottom - edgePx)) / edgePx) * 7));
+    }
+    if (delta !== 0) {
+      listEl.scrollTop += delta;
+      updateDragDropTarget(dragState.lastY);
+    }
+    dragAutoScrollRaf = requestAnimationFrame(runDragAutoScroll);
+  }
+
+  function cleanupDragVisualsAndListeners() {
+    if (dragAutoScrollRaf) {
+      cancelAnimationFrame(dragAutoScrollRaf);
+      dragAutoScrollRaf = 0;
+    }
+    window.removeEventListener('pointermove', onDragPointerMove, true);
+    window.removeEventListener('pointerup', onDragPointerUp, true);
+    window.removeEventListener('pointercancel', onDragPointerCancel, true);
+    window.removeEventListener('blur', onDragWindowBlur);
+    if (popoverEl) {
+      popoverEl.classList.remove('is-dragging-list');
+    }
+    if (dragState) {
+      if (dragState.rowEl) dragState.rowEl.classList.remove('is-dragging');
+      clearDropIndicators(dragState.listEl);
+    }
+    dragState = null;
+  }
+
+  function cancelDrag(opts) {
+    if (!dragState) return;
+    const wasActive = dragState.active;
+    cleanupDragVisualsAndListeners();
+    if (wasActive) {
+      suppressRowClickUntil = Date.now() + 220;
+      suppressOutsideClickUntil = Date.now() + 220;
+    }
+    if (!opts?.skipDeferred && deferredPushUpdate && !destroyed) {
+      const pending = deferredPushUpdate;
+      deferredPushUpdate = null;
+      handlePushUpdate(pending);
+    }
+  }
+
+  function onDragPointerMove(ev) {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    dragState.lastY = ev.clientY;
+    if (!dragState.active) {
+      const dx = Math.abs(ev.clientX - dragState.startX);
+      const dy = Math.abs(ev.clientY - dragState.startY);
+      if (Math.max(dx, dy) < dragState.threshold) return;
+      dragState.active = true;
+      if (popoverEl) popoverEl.classList.add('is-dragging-list');
+      if (dragState.rowEl) dragState.rowEl.classList.add('is-dragging');
+      if (!dragAutoScrollRaf) {
+        dragAutoScrollRaf = requestAnimationFrame(runDragAutoScroll);
+      }
+    }
+    ev.preventDefault();
+    updateDragDropTarget(ev.clientY);
+  }
+
+  function onDragPointerUp(ev) {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    const { active, fromIdx, accountId } = dragState;
+    let finalInsertIdx = dragState.insertIdx;
+    if (active) {
+      updateDragDropTarget(ev.clientY);
+      finalInsertIdx = dragState.insertIdx;
+      suppressRowClickUntil = Date.now() + 260;
+      suppressOutsideClickUntil = Date.now() + 260;
+    }
+    cleanupDragVisualsAndListeners();
+
+    if (active && finalInsertIdx !== fromIdx && finalInsertIdx !== fromIdx + 1) {
+      const ids = state.accounts.map((a) => a.id);
+      const currentFrom = ids.indexOf(accountId);
+      if (currentFrom !== -1) {
+        const [movedId] = ids.splice(currentFrom, 1);
+        const destIdx = Math.max(
+          0,
+          Math.min(ids.length, finalInsertIdx > currentFrom ? finalInsertIdx - 1 : finalInsertIdx)
+        );
+        ids.splice(destIdx, 0, movedId);
+        void commitAccountOrder(ids);
+        return;
+      }
+    }
+    if (deferredPushUpdate && !destroyed) {
+      const pending = deferredPushUpdate;
+      deferredPushUpdate = null;
+      handlePushUpdate(pending);
+    }
+  }
+
+  function onDragPointerCancel(ev) {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    cancelDrag();
+  }
+
+  function onDragWindowBlur() {
+    cancelDrag();
+  }
+
+  function startPointerDrag(e, accountId, rowEl, thresholdPx) {
+    if (destroyed || state.editingAccountId || state.isSwitching || state.accounts.length < 2 || dragState) {
+      return;
+    }
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const fromIdx = state.accounts.findIndex((a) => a.id === accountId);
+    if (fromIdx === -1) return;
+    const listEl = popoverEl ? popoverEl.querySelector('.ag-as-list') : null;
+    if (!listEl) return;
+
+    dragState = {
+      pointerId: e.pointerId,
+      accountId,
+      fromIdx,
+      rowEl,
+      listEl,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastY: e.clientY,
+      threshold: typeof thresholdPx === 'number' ? thresholdPx : 4,
+      active: false,
+      insertIdx: fromIdx,
+    };
+
+    window.addEventListener('pointermove', onDragPointerMove, true);
+    window.addEventListener('pointerup', onDragPointerUp, true);
+    window.addEventListener('pointercancel', onDragPointerCancel, true);
+    window.addEventListener('blur', onDragWindowBlur);
+  }
+
+  function capturePopoverFocus() {
+    if (!popoverEl) return null;
+    const active = document.activeElement;
+    if (!active || !popoverEl.contains(active)) return null;
+    const row = active.closest ? active.closest('.ag-as-row') : null;
+    const accountId = row ? row.getAttribute('data-account-id') : null;
+    if (!accountId) return null;
+    if (active.classList.contains('ag-as-drag-handle')) return { kind: 'handle', accountId };
+    if (active.classList.contains('ag-as-move-btn')) {
+      const dir = active.getAttribute('data-dir');
+      return { kind: dir === 'down' ? 'move-down' : 'move-up', accountId };
+    }
+    if (active.classList.contains('ag-as-row-main')) return { kind: 'main', accountId };
+    if (active.classList.contains('ag-as-edit-btn')) return { kind: 'edit', accountId };
+    return null;
+  }
+
+  function restorePopoverFocus(focusSpec) {
+    if (!popoverEl || !focusSpec || !focusSpec.accountId) return;
+    const rows = popoverEl.querySelectorAll('.ag-as-row');
+    let targetRow = null;
+    for (const r of rows) {
+      if (r.getAttribute('data-account-id') === focusSpec.accountId) {
+        targetRow = r;
+        break;
+      }
+    }
+    if (!targetRow) return;
+    let targetEl = null;
+    if (focusSpec.kind === 'handle') {
+      targetEl = targetRow.querySelector('.ag-as-drag-handle:not(:disabled)');
+    } else if (focusSpec.kind === 'move-up') {
+      targetEl =
+        targetRow.querySelector('.ag-as-move-btn[data-dir="up"]:not(:disabled)') ||
+        targetRow.querySelector('.ag-as-move-btn[data-dir="down"]:not(:disabled)') ||
+        targetRow.querySelector('.ag-as-drag-handle:not(:disabled)');
+    } else if (focusSpec.kind === 'move-down') {
+      targetEl =
+        targetRow.querySelector('.ag-as-move-btn[data-dir="down"]:not(:disabled)') ||
+        targetRow.querySelector('.ag-as-move-btn[data-dir="up"]:not(:disabled)') ||
+        targetRow.querySelector('.ag-as-drag-handle:not(:disabled)');
+    } else if (focusSpec.kind === 'main') {
+      targetEl = targetRow.querySelector('.ag-as-row-main');
+    } else if (focusSpec.kind === 'edit') {
+      targetEl = targetRow.querySelector('.ag-as-edit-btn');
+    }
+    if (targetEl && typeof targetEl.focus === 'function') {
+      try {
+        targetEl.focus({ preventScroll: true });
+      } catch {
+        try {
+          targetEl.focus();
+        } catch {}
+      }
+    }
+  }
+
+  function renderPopover(focusSpec) {
     if (destroyed || !state.popoverOpen) return;
 
     if (!popoverEl) {
@@ -1739,6 +2496,7 @@
       (document.body || document.documentElement).appendChild(popoverEl);
     }
 
+    const prevFocus = focusSpec || capturePopoverFocus();
     const prevList = popoverEl ? popoverEl.querySelector('.ag-as-list') : null;
     const prevScrollTop = prevList ? prevList.scrollTop : 0;
 
@@ -1749,10 +2507,30 @@
     const title = createEl('span', 'ag-as-pop-title');
     title.textContent = 'Hesaplar';
 
+    const headActions = createEl('div', 'ag-as-head-actions');
+
+    const liveRefreshBtn = createEl('button', `ag-as-live-btn${state.isLiveRefreshing ? ' is-spinning' : ''}`, {
+      type: 'button',
+      'data-ag-as-action': 'refresh-live',
+      title: 'Google API üzerinden tüm hesapların kotasını doğrudan yenile (Cockpit Tools gibi)',
+      'aria-label': 'Canlı kota yenile',
+    });
+    if (state.isLiveRefreshing) liveRefreshBtn.disabled = true;
+    liveRefreshBtn.appendChild(liveRefreshIconSvg(11.5));
+    const liveBtnTxt = createEl('span');
+    liveBtnTxt.textContent = state.isLiveRefreshing ? 'Yenileniyor' : 'Canlı';
+    liveRefreshBtn.appendChild(liveBtnTxt);
+    liveRefreshBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleRefreshLive();
+    });
+
     const refreshBtn = createEl('button', `ag-as-icon-btn${state.isRefreshing ? ' is-spinning' : ''}`, {
       type: 'button',
-      title: 'Yenile',
-      'aria-label': 'Yenile',
+      'data-ag-as-action': 'refresh-cache',
+      title: 'Yerel önbellekten yenile',
+      'aria-label': 'Önbellekten yenile',
     });
     refreshBtn.appendChild(refreshIconSvg(12.5));
     refreshBtn.addEventListener('click', (e) => {
@@ -1762,13 +2540,21 @@
       void handleRefreshCache();
     });
 
+    headActions.appendChild(liveRefreshBtn);
+    headActions.appendChild(refreshBtn);
     head.appendChild(title);
-    head.appendChild(refreshBtn);
+    head.appendChild(headActions);
     popoverEl.appendChild(head);
+
+    const canReorder = state.accounts.length > 1;
 
     // Table Column Header (Option #6: Hesap | 5h | 7d)
     if (state.accounts.length) {
-      const tableHead = createEl('div', 'ag-as-table-head');
+      const tableHead = createEl('div', `ag-as-table-head${canReorder ? ' is-reorderable' : ''}`);
+      if (canReorder) {
+        const colDrag = createEl('span', '', { 'aria-hidden': 'true' });
+        tableHead.appendChild(colDrag);
+      }
       const colName = createEl('span');
       colName.textContent = 'Hesap';
       const col5h = createEl('span', 'ag-as-table-head-num');
@@ -1791,14 +2577,60 @@
       listEl.appendChild(empty);
     } else {
       let inputToFocus = null;
-      for (const acc of state.accounts) {
+      const totalCount = state.accounts.length;
+      for (let idx = 0; idx < totalCount; idx += 1) {
+        const acc = state.accounts[idx];
         const isAct = isAccountActive(acc);
         const isEditing = state.editingAccountId === acc.id;
+        const displayLabel = getDisplayLabel(acc);
         const row = createEl(
           'div',
-          `ag-as-row${isAct ? ' is-active' : ''}${acc.disabled ? ' is-disabled' : ''}`,
-          { 'data-account-id': acc.id }
+          `ag-as-row${canReorder ? ' is-reorderable' : ''}${isAct ? ' is-active' : ''}${acc.disabled ? ' is-disabled' : ''}`,
+          { 'data-account-id': acc.id, 'data-account-index': String(idx) }
         );
+
+        if (canReorder) {
+          const dragHandle = createEl('button', 'ag-as-drag-handle', {
+            type: 'button',
+            'data-ag-as-action': 'drag-handle',
+            title: 'Sıralamak için sürükle (↑/↓ ok tuşları)',
+            'aria-label': `${displayLabel} hesabını sırala (Yukarı/Aşağı ok tuşları)`,
+          });
+          if (state.editingAccountId || state.isSwitching) {
+            dragHandle.disabled = true;
+          }
+          dragHandle.appendChild(gripIconSvg(12));
+          dragHandle.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          });
+          dragHandle.addEventListener('pointerdown', (e) => {
+            if (state.editingAccountId || state.isSwitching) return;
+            e.stopPropagation();
+            startPointerDrag(e, acc.id, row, 3);
+          });
+          dragHandle.addEventListener('keydown', (e) => {
+            if (state.editingAccountId || state.isSwitching) return;
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              e.stopPropagation();
+              void moveAccountByDelta(acc.id, -1, { kind: 'handle', accountId: acc.id });
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              e.stopPropagation();
+              void moveAccountByDelta(acc.id, 1, { kind: 'handle', accountId: acc.id });
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              e.stopPropagation();
+              void moveAccountToEdge(acc.id, false, { kind: 'handle', accountId: acc.id });
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              e.stopPropagation();
+              void moveAccountToEdge(acc.id, true, { kind: 'handle', accountId: acc.id });
+            }
+          });
+          row.appendChild(dragHandle);
+        }
 
         const main = createEl('div', 'ag-as-row-main', {
           role: 'button',
@@ -1819,6 +2651,7 @@
           });
           input.value = state.editingDraft;
           input.addEventListener('click', (e) => e.stopPropagation());
+          input.addEventListener('pointerdown', (e) => e.stopPropagation());
           input.addEventListener('input', () => {
             state.editingDraft = input.value;
           });
@@ -1851,7 +2684,7 @@
           inputToFocus = input;
         } else {
           const lbl = createEl('span', 'ag-as-row-label');
-          lbl.textContent = getDisplayLabel(acc);
+          lbl.textContent = displayLabel;
           nameCell.appendChild(lbl);
 
           const tierText = formatTier(acc.tier);
@@ -1890,14 +2723,34 @@
         q7Cell.appendChild(q7Reset);
         main.appendChild(q7Cell);
 
+        if (canReorder && !isEditing) {
+          main.addEventListener('pointerdown', (e) => {
+            if (state.editingAccountId || state.isSwitching) return;
+            startPointerDrag(e, acc.id, row, 6);
+          });
+        }
+
         main.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
+          if (Date.now() < suppressRowClickUntil || isDragActive()) return;
           if (state.editingAccountId === acc.id) return;
           handleSwitchAccount(acc);
         });
         main.addEventListener('keydown', (e) => {
           if (state.editingAccountId === acc.id) return;
+          if (canReorder && e.altKey && e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountByDelta(acc.id, -1, { kind: 'main', accountId: acc.id });
+            return;
+          }
+          if (canReorder && e.altKey && e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountByDelta(acc.id, 1, { kind: 'main', accountId: acc.id });
+            return;
+          }
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             e.stopPropagation();
@@ -1914,15 +2767,61 @@
             'aria-label': 'Etiketi düzenle',
           });
           editBtn.appendChild(editIconSvg(12));
+          editBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
           editBtn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
+            cancelDrag({ skipDeferred: true });
             state.editingAccountId = acc.id;
             state.editingDraft = acc.hasCustomLabel ? (acc.label || '') : '';
             state.editingSessionId += 1;
             renderPopover();
           });
-          row.appendChild(editBtn);
+
+          if (canReorder) {
+            const actionsWrap = createEl('div', 'ag-as-row-actions');
+            const moveGroup = createEl('div', 'ag-as-move-group');
+
+            const upBtn = createEl('button', 'ag-as-move-btn', {
+              type: 'button',
+              'data-dir': 'up',
+              'data-ag-as-action': 'move-up',
+              title: 'Yukarı taşı',
+              'aria-label': `${displayLabel} hesabını yukarı taşı`,
+            });
+            if (idx === 0 || state.isSwitching || state.editingAccountId) upBtn.disabled = true;
+            upBtn.appendChild(chevronUpSvg(9.5));
+            upBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+            upBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void moveAccountByDelta(acc.id, -1, { kind: 'move-up', accountId: acc.id });
+            });
+
+            const downBtn = createEl('button', 'ag-as-move-btn', {
+              type: 'button',
+              'data-dir': 'down',
+              'data-ag-as-action': 'move-down',
+              title: 'Aşağı taşı',
+              'aria-label': `${displayLabel} hesabını aşağı taşı`,
+            });
+            if (idx === totalCount - 1 || state.isSwitching || state.editingAccountId) downBtn.disabled = true;
+            downBtn.appendChild(chevronDownSvg(9.5));
+            downBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+            downBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void moveAccountByDelta(acc.id, 1, { kind: 'move-down', accountId: acc.id });
+            });
+
+            moveGroup.appendChild(upBtn);
+            moveGroup.appendChild(downBtn);
+            actionsWrap.appendChild(moveGroup);
+            actionsWrap.appendChild(editBtn);
+            row.appendChild(actionsWrap);
+          } else {
+            row.appendChild(editBtn);
+          }
         }
 
         listEl.appendChild(row);
@@ -1945,6 +2844,9 @@
     if (prevScrollTop > 0) {
       listEl.scrollTop = prevScrollTop;
     }
+    if (!state.editingAccountId && prevFocus) {
+      restorePopoverFocus(prevFocus);
+    }
   }
 
   // =========================================================================
@@ -1952,6 +2854,7 @@
   // =========================================================================
   function onDocumentClick(e) {
     if (!state.popoverOpen) return;
+    if (isDragActive() || Date.now() < suppressOutsideClickUntil) return;
     const t = e.target;
     const pathNodes = typeof e.composedPath === 'function' ? e.composedPath() : [];
     if (popoverEl && (popoverEl.contains(t) || pathNodes.includes(popoverEl))) return;
@@ -1961,6 +2864,12 @@
 
   function onDocumentKeydown(e) {
     if (e.key === 'Escape') {
+      if (isDragActive()) {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelDrag();
+        return;
+      }
       if (state.editingAccountId) {
         e.preventDefault();
         e.stopPropagation();
@@ -2076,6 +2985,11 @@
     }
     pendingRpc.clear();
 
+    cancelDrag({ skipDeferred: true });
+    pendingReorderIds = null;
+    reorderRollbackAccounts = null;
+    deferredPushUpdate = null;
+
     closePopover();
     state.toast = null;
     renderToast();
@@ -2118,13 +3032,19 @@
   const api = {
     destroy,
     refresh: () => refreshAccounts({ silent: true }),
+    refreshLive: () => handleRefreshLive(),
+    reorderAccounts: (accountIds) => commitAccountOrder(accountIds),
+    moveAccount: (accountId, delta) => moveAccountByDelta(accountId, delta),
     openPopover,
     closePopover,
     getState: () => ({
       activeId: state.activeId,
       accountCount: state.accounts.length,
+      accountIds: state.accounts.map((a) => a.id),
       popoverOpen: state.popoverOpen,
       isSwitching: state.isSwitching,
+      isLiveRefreshing: state.isLiveRefreshing,
+      isReordering: reorderInFlight,
       mounted: !!(triggerBtn && triggerBtn.isConnected),
     }),
   };

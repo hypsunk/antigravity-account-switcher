@@ -8,8 +8,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  applyAccountOrder,
   decryptAccountEnvelope,
   encryptAccountEnvelope,
+  getAccountOrder,
   getConfig,
   getLabels,
   listAccounts,
@@ -20,6 +22,7 @@ import {
   readWindowsCredential,
   redactSecrets,
   resolveEffectiveWindowQuota,
+  setAccountOrder,
   setConfig,
   setLabel,
   sha256Hex,
@@ -36,7 +39,17 @@ import {
   switchAccountNative,
   writeWindowsCredential,
 } from '../sidecars/daemon/native-switcher.mjs';
-import { AccountSwitcherDaemon, CdpSession, discoverActivePort, isEligibleTarget } from '../sidecars/daemon/main.mjs';
+import {
+  AccountSwitcherDaemon,
+  BINDING_NAME,
+  CdpSession,
+  RESOLVE_FN,
+  UPDATE_FN,
+  discoverActivePort,
+  handleRpcRequest,
+  isEligibleTarget,
+} from '../sidecars/daemon/main.mjs';
+import { refreshAllQuotasLive } from '../sidecars/daemon/quota-refresher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -136,6 +149,7 @@ function createTempCockpitFixture(tmpRoot) {
     usageMonitorDataDir,
     currentAccountPath: path.join(cockpitDir, 'current_account.json'),
     labelsFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-labels.json'),
+    orderFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-order.json'),
     configFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-config.json'),
   };
 
@@ -189,7 +203,7 @@ async function main() {
   try {
     // 1. Syntax check + agy-node.cmd import compatibility
     await runCheck('1. Syntax check & agy-node.cmd compatibility', async () => {
-      const files = ['main.mjs', 'cockpit-store.mjs', 'native-switcher.mjs', 'ui-client.js'];
+      const files = ['main.mjs', 'cockpit-store.mjs', 'native-switcher.mjs', 'quota-refresher.mjs', 'ui-client.js'];
       for (const f of files) {
         const full = path.join(DAEMON_DIR, f);
         assert.ok(fs.existsSync(full), `Missing file: ${f}`);
@@ -206,7 +220,7 @@ async function main() {
         timeout: 15000,
       });
       assert.ok(out.includes('AGY_NODE_OK'), `agy-node.cmd failed import probe: ${out}`);
-      return '4/4 files passed node --check; agy-node.cmd imported node:sqlite & cockpit-store.mjs';
+      return '5/5 files passed node --check; agy-node.cmd imported node:sqlite & cockpit-store.mjs';
     });
 
     // 2. Default email-prefix label + AES-256-GCM + label CRUD + zero leaks
@@ -649,6 +663,7 @@ async function main() {
               const newestCodeMtimeMs = Math.max(
                 fs.statSync(path.join(DAEMON_DIR, 'cockpit-store.mjs')).mtimeMs,
                 fs.statSync(path.join(DAEMON_DIR, 'native-switcher.mjs')).mtimeMs,
+                fs.statSync(path.join(DAEMON_DIR, 'quota-refresher.mjs')).mtimeMs,
                 fs.statSync(path.join(DAEMON_DIR, 'main.mjs')).mtimeMs
               );
               sidecarPidInfo = {
@@ -749,6 +764,12 @@ async function main() {
             const hasRestartToggle = popText.includes('Geçişte yeniden başlat') || Boolean(pop && pop.querySelector('.ag-as-pop-foot'));
             const hasPopSummary = Boolean(pop && pop.querySelector('.ag-as-pop-summary'));
             const refreshBtn = pop ? pop.querySelector('.ag-as-icon-btn') : null;
+            const liveRefreshBtn = pop ? pop.querySelector('.ag-as-live-btn[data-ag-as-action="refresh-live"]') : null;
+            const liveRefreshBg = liveRefreshBtn ? getComputedStyle(liveRefreshBtn).backgroundColor : null;
+            const liveRefreshGap =
+              liveRefreshBtn && refreshBtn
+                ? Math.round((refreshBtn.getBoundingClientRect().left - liveRefreshBtn.getBoundingClientRect().right) * 10) / 10
+                : -1;
             const refreshAlignedDelta =
               refreshBtn && editBtns[0]
                 ? Math.round(Math.abs(refreshBtn.getBoundingClientRect().right - editBtns[0].getBoundingClientRect().right) * 10) / 10
@@ -788,6 +809,9 @@ async function main() {
               hasPopover: Boolean(pop),
               hasRestartToggle,
               hasPopSummary,
+              hasLiveRefreshBtn: Boolean(liveRefreshBtn),
+              liveRefreshBg,
+              liveRefreshGap,
               refreshAlignedDelta,
               hasTableHead,
               checkSlotCount,
@@ -894,6 +918,9 @@ async function main() {
           assert.equal(domCheck.hasPopover, true, 'Popover did not open on click');
           assert.equal(domCheck.hasRestartToggle, false, 'Restart toggle still present in popover');
           assert.equal(domCheck.hasPopSummary, false, 'Removed .ag-as-pop-summary still present in header');
+          assert.equal(domCheck.hasLiveRefreshBtn, true, 'Missing direct live refresh button (.ag-as-live-btn)');
+          assert.equal(domCheck.liveRefreshBg, 'rgba(0, 0, 0, 0)', `Live refresh button bg not transparent: ${domCheck.liveRefreshBg}`);
+          assert.ok(domCheck.liveRefreshGap >= 2, `Live refresh button overlaps cache refresh button (gap=${domCheck.liveRefreshGap}px)`);
           assert.ok(domCheck.refreshAlignedDelta >= 0 && domCheck.refreshAlignedDelta <= 2, `Refresh button misaligned with edit column (delta=${domCheck.refreshAlignedDelta}px)`);
           assert.equal(domCheck.hasTableHead, true, 'Missing Option #6 .ag-as-table-head');
           assert.equal(domCheck.checkSlotCount, 0, 'Left check-slot gutter still present');
@@ -1159,6 +1186,904 @@ $obj = @{
       }
 
       return 'FREE models fallback, cred priority, stale snapshot, oversized id_token, sidecar filter, watch sig, and manifest URLs passed';
+    });
+
+    // 10. Direct live quota refresher (exact Cockpit Tools wire protocol, sequential pacing, anti-spam TTL, denial guards, zero leaks)
+    await runCheck('10. Direct live quota refresh (Cockpit Tools parity, sequential pacing, TTL, denial & zero leaks)', async () => {
+      const liveDir = path.join(tmpRoot, 'live-refresh');
+      const { storeOpts, acc1, acc2, nowSec } = createTempCockpitFixture(liveDir);
+      const nowMs = nowSec * 1000;
+      const future5h = new Date(nowMs + 4 * 3600 * 1000).toISOString();
+      const future7d = new Date(nowMs + 6 * 86400 * 1000).toISOString();
+
+      let oauthRefreshCalls = 0;
+      let acc1UnauthorizedOnce = true;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let cloudCodeCalls = 0;
+      let freeSummaryCalls = 0;
+      let sawLcaHeaders = false;
+      let sawAidevUa = false;
+      let sawFullMetadata = false;
+      let sawAicodeConsumersProject = false;
+
+      const mockFetch = async (url, init = {}) => {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try {
+          const u = String(url);
+          const hdrs = init.headers || {};
+          if (u.startsWith('https://oauth2.googleapis.com/token')) {
+            oauthRefreshCalls += 1;
+            const bodyStr = String(init.body || '');
+            const isAlpha = bodyStr.includes(encodeURIComponent(acc1.token.refresh_token));
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  access_token: isAlpha ? 'ya29.alpha-refreshed' : 'ya29.beta-refreshed',
+                  expires_in: 3600,
+                  token_type: 'Bearer',
+                }),
+            };
+          }
+
+          cloudCodeCalls += 1;
+          const auth = String(hdrs.Authorization || '');
+          const parsedBody = init.body ? JSON.parse(String(init.body)) : {};
+          if (parsedBody.project === 'aicode-consumers') {
+            sawAicodeConsumersProject = true;
+          }
+
+          // Simulate 401 on acc1's initial token to test automatic OAuth force-refresh + retry
+          if (auth.includes('ya29.test-access-alpha') && acc1UnauthorizedOnce) {
+            acc1UnauthorizedOnce = false;
+            return { ok: false, status: 401, text: async () => '{"error":"unauthorized"}' };
+          }
+          if (u.includes(':loadCodeAssist')) {
+            if (
+              String(hdrs['User-Agent'] || '').includes('google-api-nodejs-client/') &&
+              String(hdrs['x-goog-api-client'] || '').startsWith('gl-node/')
+            ) {
+              sawLcaHeaders = true;
+            }
+            if (
+              parsedBody?.mode === 'FULL_ELIGIBILITY_CHECK' &&
+              parsedBody?.metadata?.ideName === 'antigravity' &&
+              parsedBody?.metadata?.pluginType === 'GEMINI'
+            ) {
+              sawFullMetadata = true;
+            }
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  cloudaicompanionProject: auth.includes('alpha') ? 'proj-alpha' : 'aicode-consumers',
+                  paidTier: { id: auth.includes('alpha') ? 'g1-pro-tier' : 'free-tier' },
+                }),
+            };
+          }
+          if (String(hdrs['User-Agent'] || '').includes('aidev_client;')) {
+            sawAidevUa = true;
+          }
+          if (u.includes(':fetchAvailableModels')) {
+            if (auth.includes('alpha')) {
+              return {
+                ok: true,
+                status: 200,
+                text: async () =>
+                  JSON.stringify({
+                    models: { 'gemini-4-neon-high': { quotaInfo: { remainingFraction: 0.77, resetTime: future5h } } },
+                  }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  models: {
+                    'gemini-3-flash': { quotaInfo: { remainingFraction: 0.64, resetTime: future5h } },
+                    'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 0.81, resetTime: future7d } },
+                  },
+                }),
+            };
+          }
+          if (u.includes(':retrieveUserQuotaSummary')) {
+            if (!auth.includes('alpha')) {
+              freeSummaryCalls += 1;
+              return { ok: false, status: 403, text: async () => '{"error":{"message":"Forbidden"}}' };
+            }
+            // Test Proto3 omitted remainingFraction on exhausted 5h bucket (should parse as 0%)
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  groups: [
+                    {
+                      displayName: 'Gemini Models',
+                      buckets: [
+                        { bucketId: 'gemini-5h', window: '5h', resetTime: future5h },
+                        { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.55, resetTime: future7d },
+                      ],
+                    },
+                  ],
+                }),
+            };
+          }
+          return { ok: false, status: 404, text: async () => '{}' };
+        } finally {
+          inFlight -= 1;
+        }
+      };
+
+      // Force network refresh (cacheTtlMs: 0 for initial run)
+      const rpcRes = await handleRpcRequest(
+        { action: 'refresh-live' },
+        {
+          storeOpts: { ...storeOpts, skipCredRead: true },
+          refreshOpts: {
+            fetchFn: mockFetch,
+            nowFn: () => nowMs,
+            singleFlight: false,
+            force: true,
+            interAccountDelayMs: 0,
+          },
+        }
+      );
+
+      assert.equal(rpcRes.ok, true);
+      assert.equal(rpcRes.refreshedCount, 2);
+      assert.equal(rpcRes.failedCount, 0);
+      assert.equal(oauthRefreshCalls, 2, 'Expected 2 OAuth refreshes (acc1 401 retry + acc2 expiring token)');
+      assert.equal(maxInFlight, 1, `Expected strict sequential requests (maxInFlight=1), got ${maxInFlight}`);
+      assert.equal(sawLcaHeaders, true, 'loadCodeAssist missing Cockpit Tools google-api-nodejs-client / x-goog-api-client headers');
+      assert.equal(sawFullMetadata, true, 'loadCodeAssist missing FULL_ELIGIBILITY_CHECK & full metadata');
+      assert.equal(sawAidevUa, true, 'fetchAvailableModels/retrieveUserQuotaSummary missing aidev_client User-Agent');
+      assert.equal(sawAicodeConsumersProject, false, 'Must never send project: "aicode-consumers"');
+      assert.equal(freeSummaryCalls, 0, 'FREE account should skip guaranteed-403 retrieveUserQuotaSummary when models succeeded');
+
+      const resAlpha = rpcRes.accounts.find((a) => a.id === acc1.id);
+      const resBeta = rpcRes.accounts.find((a) => a.id === acc2.id);
+      assert.equal(resAlpha.quota5h, 0, 'Proto3 omitted remainingFraction with future resetTime must parse as 0%');
+      assert.equal(resAlpha.quotaWeekly, 55, 'Expected alpha weekly 55%');
+      assert.equal(resBeta.quota5h, 64, 'Expected FREE beta 5h 64% from models');
+      assert.equal(resBeta.quotaWeekly, 81, 'Expected FREE beta 7d 81% from models');
+
+      // Anti-spam 60s cache TTL: immediate second refresh must make 0 network calls
+      const callsBeforeSecond = cloudCodeCalls;
+      const secondRes = await handleRpcRequest(
+        { action: 'refresh-live' },
+        {
+          storeOpts: { ...storeOpts, skipCredRead: true },
+          refreshOpts: {
+            fetchFn: mockFetch,
+            nowFn: () => nowMs + 10000,
+            singleFlight: false,
+            interAccountDelayMs: 0,
+          },
+        }
+      );
+      assert.equal(secondRes.ok, true);
+      assert.equal(secondRes.refreshedCount, 0);
+      assert.equal(secondRes.cachedCount, 2);
+      assert.equal(cloudCodeCalls, callsBeforeSecond, 'Second refresh within 60s TTL must make zero Cloud Code API calls');
+
+      // Verify Cockpit Tools v2 cache schema (projectId=null for aicode-consumers) & zero .bak files
+      const alphaCache = JSON.parse(
+        fs.readFileSync(path.join(storeOpts.cacheDir, `${sha256Hex(acc1.email)}.json`), 'utf8')
+      );
+      const betaCache = JSON.parse(
+        fs.readFileSync(path.join(storeOpts.cacheDir, `${sha256Hex(acc2.email)}.json`), 'utf8')
+      );
+      assert.equal(alphaCache.version, 2);
+      assert.equal(alphaCache.source, 'authorized');
+      assert.equal(alphaCache.customSource, 'desktop');
+      assert.equal(alphaCache.projectId, 'proj-alpha');
+      assert.equal(betaCache.projectId, null, 'aicode-consumers must be stored as projectId: null');
+      assert.ok(alphaCache.payload?.quota_summary?.groups?.length === 1);
+      assert.equal(fs.readdirSync(storeOpts.accountsDir).filter((n) => n.endsWith('.bak')).length, 0);
+
+      // Forbidden account skip guard + explicit VALIDATION_REQUIRED stop guard
+      const betaRec = readAccountRecord(acc2.id, storeOpts).account;
+      betaRec.quota = { ...(betaRec.quota || {}), is_forbidden: true };
+      writeAccountRecord(acc2.id, betaRec, storeOpts);
+      let denialSummaryCalls = 0;
+      const denialRes = await refreshAllQuotasLive({
+        ...storeOpts,
+        skipCredRead: true,
+        singleFlight: false,
+        force: true,
+        interAccountDelayMs: 0,
+        nowFn: () => nowMs + 120000,
+        fetchFn: async (url) => {
+          const u = String(url);
+          if (u.includes(':loadCodeAssist')) return { ok: true, status: 200, text: async () => '{}' };
+          if (u.includes(':fetchAvailableModels')) {
+            return {
+              ok: false,
+              status: 403,
+              text: async () => JSON.stringify({ error: { message: 'Verify your account', details: [{ reason: 'VALIDATION_REQUIRED' }] } }),
+            };
+          }
+          if (u.includes(':retrieveUserQuotaSummary')) {
+            denialSummaryCalls += 1;
+            return { ok: false, status: 403, text: async () => '{}' };
+          }
+          return { ok: false, status: 404, text: async () => '{}' };
+        },
+      });
+      assert.equal(denialRes.skippedCount, 2, 'Forbidden + VALIDATION_REQUIRED accounts must both be skipped cleanly');
+      assert.equal(denialSummaryCalls, 0, 'Must NOT call retrieveUserQuotaSummary after VALIDATION_REQUIRED 403');
+
+      // Zero PII / secret leaks in RPC response
+      const serialized = JSON.stringify(rpcRes);
+      assert.equal(serialized.includes('@'), false, 'refresh-live leaked @');
+      for (const needle of ['access_token', 'refresh_token', 'ya29.', '1//', 'GOCSPX-']) {
+        assert.equal(serialized.includes(needle), false, `refresh-live leaked ${needle}`);
+      }
+
+      // Verify weekly-only fresh cache beats older usage history & never steals Claude 3p-5h
+      fs.writeFileSync(
+        path.join(storeOpts.usageMonitorDataDir, 'account_quota_history.json'),
+        JSON.stringify({
+          accounts: {
+            [acc2.email]: {
+              updatedAtMs: nowMs - 60000,
+              pools: { Gemini: { points: [[nowMs - 60000, 12, 34]] } },
+            },
+          },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(storeOpts.cacheDir, `${sha256Hex(acc2.email)}.json`),
+        JSON.stringify({
+          version: 2,
+          updatedAt: nowMs,
+          payload: {
+            quota_summary: {
+              groups: [
+                {
+                  displayName: 'Gemini Models',
+                  buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 1, resetTime: future7d }],
+                },
+                {
+                  displayName: 'Claude and GPT models',
+                  buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 1 }],
+                },
+              ],
+            },
+          },
+        }),
+        'utf8'
+      );
+      const weeklyOnlyListed = await listAccounts({ ...storeOpts, nowMs, skipCredRead: true });
+      const weeklyOnlyBeta = weeklyOnlyListed.accounts.find((a) => a.id === acc2.id);
+      assert.equal(weeklyOnlyBeta.quotaWeekly, 100, 'Newer weekly-only cache must not be overwritten by older usage history');
+      assert.equal(weeklyOnlyBeta.quota5h, null, 'Weekly-only Gemini cache must not steal 3p-5h or stale history');
+
+      return 'Cockpit Tools headers/metadata, maxInFlight=1, aicode-consumers filter, FREE skip, 60s TTL, forbidden/VALIDATION_REQUIRED guards & zero leaks verified';
+    });
+
+    // 11. Account ordering persistence & edge cases (store layer)
+    await runCheck('11. Account ordering persistence, edge cases, add/delete & switch parity', async () => {
+      // A) Empty store (0 accounts)
+      const emptyDir = path.join(tmpRoot, 'order-empty');
+      const emptyFixture = createTempCockpitFixture(emptyDir);
+      {
+        const db = new DatabaseSync(emptyFixture.storeOpts.sqlitePath);
+        db.exec('DELETE FROM summaries');
+        db.close();
+      }
+      assert.deepEqual(getAccountOrder(emptyFixture.storeOpts), []);
+      assert.deepEqual((await listAccounts({ ...emptyFixture.storeOpts, skipCredRead: true })).accounts, []);
+      assert.deepEqual(setAccountOrder([], emptyFixture.storeOpts).order, []);
+      assert.deepEqual(setAccountOrder(['ghost-id'], emptyFixture.storeOpts).order, []);
+
+      // B) Single-account store
+      const singleDir = path.join(tmpRoot, 'order-single');
+      const singleFixture = createTempCockpitFixture(singleDir);
+      {
+        const db = new DatabaseSync(singleFixture.storeOpts.sqlitePath);
+        db.prepare('DELETE FROM summaries WHERE account_id = ?').run(singleFixture.acc2.id);
+        db.close();
+      }
+      assert.deepEqual(setAccountOrder([singleFixture.acc1.id], singleFixture.storeOpts).order, [singleFixture.acc1.id]);
+      const singleListed = await listAccounts({ ...singleFixture.storeOpts, skipCredRead: true });
+      assert.deepEqual(singleListed.accounts.map((a) => a.id), [singleFixture.acc1.id]);
+      assert.equal(singleListed.activeId, singleFixture.acc1.id);
+      assert.equal(singleListed.accounts[0].isCurrent, true);
+
+      // C) Multi-account store (3 accounts -> add 4th -> delete 2nd -> switch active -> reset)
+      const multiDir = path.join(tmpRoot, 'order-multi');
+      const { storeOpts, acc1, acc2, nowSec } = createTempCockpitFixture(multiDir);
+      const acc3 = {
+        id: 'acc-gamma-003',
+        email: 'gamma.dev@example.com',
+        disabled: false,
+        last_used: nowSec - 700,
+        token: {
+          access_token: 'ya29.test-access-gamma',
+          refresh_token: '1//test-refresh-gamma',
+          expires_in: 3600,
+          expiry_timestamp: nowSec + 3600,
+          token_type: 'Bearer',
+          email: 'gamma.dev@example.com',
+        },
+        quota: { subscription_tier: 'g1-pro-tier' },
+      };
+      writeAccountRecord(acc3.id, acc3, storeOpts);
+      {
+        const db = new DatabaseSync(storeOpts.sqlitePath);
+        db.prepare(
+          'INSERT INTO summaries (source, position, account_id, email, created_at, last_used, plan_type) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        ).run('antigravity', 2, acc3.id, acc3.email, nowSec - 800, acc3.last_used, 'g1-pro-tier');
+        db.close();
+      }
+
+      // Seed custom label & config to prove ordering never clobbers them
+      setLabel(acc2.id, 'Beta Custom', storeOpts);
+      setConfig({ compactRows: true }, storeOpts);
+
+      const initialListed = await listAccounts({ ...storeOpts, skipCredRead: true });
+      assert.deepEqual(initialListed.accounts.map((a) => a.id), [acc1.id, acc2.id, acc3.id]);
+      assert.equal(initialListed.activeId, acc1.id);
+
+      // Save reversed/custom order and verify atomic persistence + activeId stability
+      const saved1 = setAccountOrder([acc3.id, acc1.id, acc2.id], storeOpts);
+      assert.deepEqual(saved1.order, [acc3.id, acc1.id, acc2.id]);
+      assert.ok(fs.existsSync(storeOpts.orderFile), 'orderFile must be persisted to disk');
+      const cfgDirFiles = fs.readdirSync(path.dirname(storeOpts.orderFile));
+      assert.equal(cfgDirFiles.some((n) => n.endsWith('.tmp') || n.endsWith('.bak')), false, 'No temp/bak files left behind');
+      assert.deepEqual(getAccountOrder(storeOpts), [acc3.id, acc1.id, acc2.id]);
+
+      const reloaded1 = await listAccounts({ ...storeOpts, skipCredRead: true });
+      assert.deepEqual(reloaded1.accounts.map((a) => a.id), [acc3.id, acc1.id, acc2.id]);
+      assert.equal(reloaded1.activeId, acc1.id, 'Reordering must not change activeId');
+      assert.deepEqual(
+        reloaded1.accounts.map((a) => a.isCurrent),
+        [false, true, false],
+        'Only activeId should remain isCurrent after reorder'
+      );
+      assert.equal(reloaded1.accounts.find((a) => a.id === acc2.id)?.label, 'Beta Custom', 'Custom label preserved');
+      assert.equal(reloaded1.config.compactRows, true, 'Config preserved');
+
+      // Duplicates (first wins), unknown IDs dropped, omitted known IDs appended deterministically
+      const saved2 = setAccountOrder([acc2.id, 'unknown-999', acc2.id, acc3.id], storeOpts);
+      assert.deepEqual(saved2.order, [acc2.id, acc3.id, acc1.id]);
+      assert.deepEqual(
+        (await listAccounts({ ...storeOpts, skipCredRead: true })).accounts.map((a) => a.id),
+        [acc2.id, acc3.id, acc1.id]
+      );
+
+      // Newly added account (acc4) appends deterministically after saved order
+      const acc4 = {
+        id: 'acc-delta-004',
+        email: 'delta.new@example.com',
+        disabled: false,
+        last_used: nowSec - 50,
+        token: {
+          access_token: 'ya29.test-access-delta',
+          refresh_token: '1//test-refresh-delta',
+          expires_in: 3600,
+          expiry_timestamp: nowSec + 3600,
+          token_type: 'Bearer',
+          email: 'delta.new@example.com',
+        },
+        quota: { subscription_tier: 'g1-free-tier' },
+      };
+      writeAccountRecord(acc4.id, acc4, storeOpts);
+      {
+        const db = new DatabaseSync(storeOpts.sqlitePath);
+        db.prepare(
+          'INSERT INTO summaries (source, position, account_id, email, created_at, last_used, plan_type) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        ).run('antigravity', 3, acc4.id, acc4.email, nowSec - 700, acc4.last_used, 'g1-free-tier');
+        db.close();
+      }
+      assert.deepEqual(
+        (await listAccounts({ ...storeOpts, skipCredRead: true })).accounts.map((a) => a.id),
+        [acc2.id, acc3.id, acc1.id, acc4.id],
+        'Newly added account must appear deterministically after saved order'
+      );
+
+      // Deleted account (acc2) ignored cleanly on read and cleaned up on next write
+      {
+        const db = new DatabaseSync(storeOpts.sqlitePath);
+        db.prepare('DELETE FROM summaries WHERE account_id = ?').run(acc2.id);
+        db.close();
+      }
+      const afterDelete = await listAccounts({ ...storeOpts, skipCredRead: true });
+      assert.deepEqual(
+        afterDelete.accounts.map((a) => a.id),
+        [acc3.id, acc1.id, acc4.id],
+        'Deleted account in saved order must be ignored cleanly'
+      );
+      const cleanedSave = setAccountOrder([acc4.id, acc3.id, acc2.id, acc1.id], storeOpts);
+      assert.deepEqual(cleanedSave.order, [acc4.id, acc3.id, acc1.id], 'Deleted account must be pruned on write');
+
+      // Active account switching after reorder preserves custom order
+      const switchRes = await switchAccountNative(acc3.id, {
+        ...storeOpts,
+        nowFn: () => nowSec * 1000,
+        launchOnSwitch: false,
+        credWriteFn: async () => {},
+        relaunchFn: async () => {},
+      });
+      assert.equal(switchRes.ok, true);
+      const afterSwitch = await listAccounts({ ...storeOpts, skipCredRead: true });
+      assert.equal(afterSwitch.activeId, acc3.id, 'Active account should switch to acc3');
+      assert.deepEqual(
+        afterSwitch.accounts.map((a) => a.id),
+        [acc4.id, acc3.id, acc1.id],
+        'Custom order must persist across account switches'
+      );
+      assert.deepEqual(afterSwitch.accounts.map((a) => a.isCurrent), [false, true, false]);
+
+      // Validation & security: invalid inputs throw and MUST NOT mutate orderFile on disk
+      const beforeInvalidRaw = fs.readFileSync(storeOpts.orderFile, 'utf8');
+      const invalidPayloads = [
+        null,
+        undefined,
+        'acc-alpha-001',
+        { order: [acc1.id] },
+        [123],
+        [null],
+        [''],
+        ['   '],
+        ['../etc/passwd'],
+        ['acc\\bad'],
+        ['<script>alert(1)</script>'],
+        ['acc\u0000null'],
+        Array.from({ length: 257 }, (_, i) => `acc-${i}`),
+      ];
+      for (const bad of invalidPayloads) {
+        assert.throws(() => setAccountOrder(bad, storeOpts), `Expected setAccountOrder to reject ${JSON.stringify(bad)?.slice(0, 40)}`);
+      }
+      assert.equal(fs.readFileSync(storeOpts.orderFile, 'utf8'), beforeInvalidRaw, 'Invalid inputs must not mutate orderFile');
+
+      // applyAccountOrder pure helper edge cases
+      assert.deepEqual(applyAccountOrder([], ['a']), []);
+      assert.deepEqual(applyAccountOrder([{ id: 'a' }], ['b']), [{ id: 'a' }]);
+      assert.deepEqual(
+        applyAccountOrder([{ id: 'a' }, { id: 'b' }, { id: 'c' }], ['c', 'ghost', 'c', 42, 'a']).map((x) => x.id),
+        ['c', 'a', 'b']
+      );
+
+      // Corrupt orderFile falls back cleanly to SQLite order
+      fs.writeFileSync(storeOpts.orderFile, '{not-valid-json', 'utf8');
+      assert.deepEqual(getAccountOrder(storeOpts), []);
+      assert.deepEqual(
+        (await listAccounts({ ...storeOpts, skipCredRead: true })).accounts.map((a) => a.id),
+        [acc1.id, acc3.id, acc4.id]
+      );
+
+      // Explicit empty array [] reset
+      setAccountOrder([acc4.id, acc1.id, acc3.id], storeOpts);
+      assert.deepEqual(setAccountOrder([], storeOpts).order, []);
+      assert.deepEqual(
+        (await listAccounts({ ...storeOpts, skipCredRead: true })).accounts.map((a) => a.id),
+        [acc1.id, acc3.id, acc4.id],
+        'Empty array reset must restore default SQLite order'
+      );
+
+      return 'Empty/single/multi ordering, dedup/unknown/partial, add/delete, switch parity, corrupt fallback, [] reset & validation verified';
+    });
+
+    // 12. RPC reorder-accounts, multi-session broadcast, anti-self-echo & security
+    await runCheck('12. RPC reorder-accounts, multi-window broadcast, watch sig & security', async () => {
+      const rpcDir = path.join(tmpRoot, 'order-rpc');
+      const { storeOpts, acc1, acc2 } = createTempCockpitFixture(rpcDir);
+      const opts = { storeOpts: { ...storeOpts, skipCredRead: true } };
+
+      // Valid RPC with nested payload.accountIds
+      const r1 = await handleRpcRequest(
+        { action: 'reorder-accounts', payload: { accountIds: [acc2.id, acc1.id] } },
+        opts
+      );
+      assert.equal(r1.ok, true);
+      assert.deepEqual(r1.order, [acc2.id, acc1.id]);
+      assert.deepEqual(r1.accounts.map((a) => a.id), [acc2.id, acc1.id]);
+      assert.equal(r1.activeId, acc1.id);
+
+      // Subsequent list-accounts, refresh-cache, set-label all honor persisted order
+      const rList = await handleRpcRequest({ action: 'list-accounts' }, opts);
+      assert.deepEqual(rList.accounts.map((a) => a.id), [acc2.id, acc1.id]);
+      const rCache = await handleRpcRequest({ action: 'refresh-cache' }, opts);
+      assert.deepEqual(rCache.accounts.map((a) => a.id), [acc2.id, acc1.id]);
+      const rLabel = await handleRpcRequest(
+        { action: 'set-label', payload: { accountId: acc2.id, label: 'First Now' } },
+        opts
+      );
+      assert.equal(rLabel.ok, true);
+      assert.deepEqual(rLabel.accounts.map((a) => a.id), [acc2.id, acc1.id]);
+      assert.equal(rLabel.accounts[0].label, 'First Now');
+
+      // Top-level accountIds also supported
+      const rTop = await handleRpcRequest({ action: 'reorder-accounts', accountIds: [acc1.id, acc2.id] }, opts);
+      assert.equal(rTop.ok, true);
+      assert.deepEqual(rTop.accounts.map((a) => a.id), [acc1.id, acc2.id]);
+
+      // Invalid payloads return { ok: false, error }, never throw, never leak secrets/emails, never touch disk
+      const diskBefore = fs.readFileSync(storeOpts.orderFile, 'utf8');
+      for (const badPayload of [
+        { action: 'reorder-accounts' },
+        { action: 'reorder-accounts', payload: { accountIds: 'not-an-array' } },
+        { action: 'reorder-accounts', payload: { accountIds: ['<img src=x onerror=alert(1)>'] } },
+        { action: 'reorder-accounts', payload: { accountIds: ['../secret'] } },
+        { action: 'reorder-accounts', payload: { accountIds: ['user@example.com/bad'] } },
+        { action: 'reorder-accounts', payload: { accountIds: ['ya29.supersecret123456/bad'] } },
+        { action: 'reorder-accounts', payload: { accountIds: Array.from({ length: 257 }, (_, i) => `id-${i}`) } },
+      ]) {
+        const res = await handleRpcRequest(badPayload, opts);
+        assert.equal(res.ok, false, `Expected ok=false for ${JSON.stringify(badPayload).slice(0, 60)}`);
+        assert.equal(typeof res.error, 'string');
+        const ser = JSON.stringify(res);
+        assert.equal(ser.includes('@'), false, 'Error leaked @');
+        assert.equal(ser.includes('ya29.'), false, 'Error leaked token');
+      }
+      assert.equal(fs.readFileSync(storeOpts.orderFile, 'utf8'), diskBefore, 'Failed RPC must not alter orderFile');
+
+      // Watch signature changes when orderFile changes on disk
+      const daemon = new AccountSwitcherDaemon({ storeOpts: { ...storeOpts, skipCredRead: true } });
+      daemon.running = true;
+      const sigBefore = daemon._computeWatchFilesSignature();
+      setAccountOrder([acc2.id, acc1.id], storeOpts);
+      const sigAfter = daemon._computeWatchFilesSignature();
+      assert.notEqual(sigBefore, sigAfter, '_computeWatchFilesSignature must detect orderFile changes');
+
+      // Multi-session broadcast & anti-self-echo via _handleBindingCall
+      const originEvals = [];
+      const otherEvals = [];
+      const makeMockEntry = (sink) => ({
+        mainFrameId: 'frame-main',
+        contextFrames: new Map([[1, { frameId: 'frame-main', isDefault: true, type: 'default' }]]),
+        rpcCompletedCount: 0,
+        session: {
+          closed: false,
+          evaluate: async (expr) => {
+            sink.push(expr);
+            return undefined;
+          },
+          close: () => {},
+        },
+      });
+      const originEntry = makeMockEntry(originEvals);
+      const otherEntry = makeMockEntry(otherEvals);
+      daemon.sessions.set('ws://origin', originEntry);
+      daemon.sessions.set('ws://other', otherEntry);
+      daemon._lastWatchSig = daemon._computeWatchFilesSignature();
+
+      await daemon._handleBindingCall(originEntry, {
+        name: BINDING_NAME,
+        executionContextId: 1,
+        payload: JSON.stringify({
+          id: 'req-reorder-1',
+          action: 'reorder-accounts',
+          payload: { accountIds: [acc1.id, acc2.id] },
+        }),
+      });
+      assert.equal(originEvals.length, 1, 'Origin session should receive RPC resolve');
+      assert.ok(originEvals[0].includes(RESOLVE_FN) && originEvals[0].includes('"ok":true'), 'Origin resolve payload invalid');
+      assert.equal(otherEvals.length, 1, 'Other session should receive live broadcast');
+      assert.ok(otherEvals[0].includes(UPDATE_FN) && otherEvals[0].includes(acc1.id), 'Broadcast payload missing UPDATE_FN/accounts');
+
+      // Anti-self-echo: immediate _pushUpdatesIfFilesChanged() must not re-broadcast
+      await daemon._pushUpdatesIfFilesChanged();
+      assert.equal(otherEvals.length, 1, 'In-daemon reorder must refresh _lastWatchSig and avoid self-echo broadcast');
+
+      // Invalid binding call must resolve ok=false to origin and send ZERO broadcasts to other sessions
+      await daemon._handleBindingCall(originEntry, {
+        name: BINDING_NAME,
+        executionContextId: 1,
+        payload: JSON.stringify({
+          id: 'req-reorder-bad',
+          action: 'reorder-accounts',
+          payload: { accountIds: ['../evil'] },
+        }),
+      });
+      assert.equal(originEvals.length, 2);
+      assert.ok(originEvals[1].includes('"ok":false'));
+      assert.equal(otherEvals.length, 1, 'Failed reorder RPC must NOT broadcast to other sessions');
+
+      return 'RPC reorder-accounts, invalid rejection/redaction, watch sig, multi-session broadcast & anti-self-echo verified';
+    });
+
+    // 13. UI reorder static audit + live CDP interactive verification (non-destructive)
+    await runCheck('13. UI reorder static audit & live CDP drag/move/keyboard/edit/rollback verification', async () => {
+      const uiSrc = fs.readFileSync(path.join(DAEMON_DIR, 'ui-client.js'), 'utf8');
+      for (const token of [
+        'ag-as-drag-handle',
+        'ag-as-move-group',
+        'ag-as-move-btn',
+        'is-reorderable',
+        'is-dragging-list',
+        'is-dragging',
+        'is-drop-before',
+        'is-drop-after',
+        'reorder-accounts',
+        'suppressRowClickUntil',
+        'suppressOutsideClickUntil',
+        'cancelDrag',
+        'capturePopoverFocus',
+        'restorePopoverFocus',
+        'reorderAccounts',
+        'moveAccount',
+      ]) {
+        assert.ok(uiSrc.includes(token), `ui-client.js missing reorder symbol/token: ${token}`);
+      }
+
+      const port = discoverActivePort();
+      assert.ok(port, 'Antigravity DevToolsActivePort not found');
+      const targetsRes = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      const targets = await targetsRes.json();
+      const eligible = targets.filter(isEligibleTarget);
+      assert.ok(eligible.length >= 1, 'No eligible Antigravity targets');
+
+      let ranInteractive = false;
+      let interactiveSummary = '';
+      for (const target of eligible) {
+        const session = await CdpSession.connect(target.webSocketDebuggerUrl, 4000);
+        const pageExceptions = [];
+        try {
+          session.on('Runtime.exceptionThrown', (params) => {
+            pageExceptions.push(params?.exceptionDetails?.text || 'exception');
+          });
+          await session.send('Runtime.enable', {}, 4000);
+
+          const res = await session.evaluate(
+            `(async () => {
+              const isHost = Boolean(document.body && (document.body.classList.contains('theme-standalone') || document.body.classList.contains('monaco-workbench') || document.querySelector('[data-testid="sidebar-split"], div[role="navigation"][aria-label="Sidebar"], .monaco-workbench')));
+              if (!isHost || !window.__agAccountSwitcherUi) return { isHost: false };
+
+              const api = window.__agAccountSwitcherUi;
+              const origCall = window.__agAccountSwitcherCall;
+              const waitTick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+              const getDomIds = () =>
+                Array.from(document.querySelectorAll('#ag-as-popover .ag-as-row')).map((r) => r.getAttribute('data-account-id'));
+
+              let serverAccounts = [
+                { id: 'qa-ord-1', label: 'Alpha', defaultLabel: 'Alpha', hasCustomLabel: false, isCurrent: true, disabled: false, tier: 'PRO', quota5h: 90, quotaWeekly: 80, reset5h: '3h', resetWeekly: '5d' },
+                { id: 'qa-ord-2', label: 'Beta', defaultLabel: 'Beta', hasCustomLabel: false, isCurrent: false, disabled: false, tier: 'ULTRA', quota5h: 60, quotaWeekly: 70, reset5h: '2h', resetWeekly: '4d' },
+                { id: 'qa-ord-3', label: 'Gamma', defaultLabel: 'Gamma', hasCustomLabel: false, isCurrent: false, disabled: false, tier: 'FREE', quota5h: 40, quotaWeekly: 50, reset5h: '1h', resetWeekly: '3d' },
+              ];
+              let failNextReorder = false;
+              let reorderDelayMs = 0;
+              const rpcLog = [];
+
+              const reorderServer = (ids) => {
+                const byId = new Map(serverAccounts.map((a) => [a.id, a]));
+                const next = [];
+                const seen = new Set();
+                for (const id of ids) {
+                  if (byId.has(id) && !seen.has(id)) {
+                    seen.add(id);
+                    next.push(byId.get(id));
+                  }
+                }
+                for (const a of serverAccounts) {
+                  if (!seen.has(a.id)) next.push(a);
+                }
+                serverAccounts = next;
+              };
+
+              window.__agAccountSwitcherCall = (raw) => {
+                const msg = JSON.parse(raw);
+                rpcLog.push({ action: msg.action, payload: msg.payload });
+                const respond = (result) => {
+                  if (typeof window.__agAccountSwitcherResolve === 'function') {
+                    window.__agAccountSwitcherResolve(msg.id, JSON.stringify(result));
+                  }
+                };
+                if (msg.action === 'list-accounts' || msg.action === 'refresh-cache') {
+                  setTimeout(() => respond({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' }), 0);
+                } else if (msg.action === 'reorder-accounts') {
+                  const delay = reorderDelayMs;
+                  const shouldFail = failNextReorder;
+                  failNextReorder = false;
+                  setTimeout(() => {
+                    if (shouldFail) {
+                      respond({ ok: false, error: 'Disk write failed (simulated)' });
+                    } else {
+                      reorderServer(msg.payload?.accountIds || []);
+                      respond({ ok: true, order: serverAccounts.map((a) => a.id), accounts: serverAccounts.slice(), activeId: 'qa-ord-1' });
+                    }
+                  }, delay);
+                } else if (msg.action === 'switch-account') {
+                  setTimeout(() => respond({ ok: false, error: 'mock-switch-intercepted' }), 0);
+                } else {
+                  setTimeout(() => respond({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' }), 0);
+                }
+              };
+
+              try {
+                // Inject synthetic 3-account state and open popover
+                window.__agAccountSwitcherOnUpdate({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' });
+                api.openPopover();
+                await waitTick(40);
+
+                const initialDom = getDomIds();
+                const firstUpDisabled = Boolean(document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-1"] .ag-as-move-btn[data-dir="up"]')?.disabled);
+                const lastDownDisabled = Boolean(document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-3"] .ag-as-move-btn[data-dir="down"]')?.disabled);
+                const handleCount = document.querySelectorAll('#ag-as-popover .ag-as-drag-handle').length;
+
+                // 1) Accessible up button click on row 2 (qa-ord-2 -> top)
+                document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-2"] .ag-as-move-btn[data-dir="up"]').click();
+                const afterUpOptimistic = getDomIds();
+                await waitTick(40);
+                const afterUpConfirmed = getDomIds();
+
+                // 2) Keyboard ArrowDown on qa-ord-2 drag handle -> back to index 1
+                const handle2 = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-2"] .ag-as-drag-handle');
+                handle2.focus();
+                handle2.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+                await waitTick(40);
+                const afterKeyDown = getDomIds();
+                const focusPreservedOnHandle = Boolean(
+                  document.activeElement &&
+                  document.activeElement.classList.contains('ag-as-drag-handle') &&
+                  document.activeElement.closest('.ag-as-row')?.getAttribute('data-account-id') === 'qa-ord-2'
+                );
+
+                // 3) Alt+ArrowUp on .ag-as-row-main of qa-ord-3 -> index 1
+                const main3 = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-3"] .ag-as-row-main');
+                main3.focus();
+                main3.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true }));
+                await waitTick(40);
+                const afterAltUp = getDomIds(); // [qa-ord-1, qa-ord-3, qa-ord-2]
+
+                // 4) Pointer drag-and-drop on .ag-as-row-main (qa-ord-1 down to bottom) + click suppression
+                const switchesBeforeDrag = rpcLog.filter((r) => r.action === 'switch-account').length;
+                const row1 = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-1"]');
+                const rowLast = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-2"]');
+                const main1 = row1.querySelector('.ag-as-row-main');
+                const r1 = row1.getBoundingClientRect();
+                const rL = rowLast.getBoundingClientRect();
+                main1.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 11, pointerType: 'mouse', button: 0, clientX: r1.left + 20, clientY: r1.top + r1.height / 2, bubbles: true }));
+                window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 11, pointerType: 'mouse', button: 0, clientX: r1.left + 20, clientY: rL.bottom - 2, bubbles: true }));
+                const draggingClassActive = Boolean(document.getElementById('ag-as-popover')?.classList.contains('is-dragging-list'));
+                const dropIndicatorActive = Boolean(document.querySelector('#ag-as-popover .ag-as-row.is-drop-after, #ag-as-popover .ag-as-row.is-drop-before'));
+                window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 11, pointerType: 'mouse', button: 0, clientX: r1.left + 20, clientY: rL.bottom - 2, bubbles: true }));
+                // Immediate trailing click after drag must be suppressed (no switch-account)
+                const main1After = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-1"] .ag-as-row-main');
+                main1After?.click();
+                await waitTick(40);
+                const afterDragIds = getDomIds(); // [qa-ord-3, qa-ord-2, qa-ord-1]
+                const switchesAfterDrag = rpcLog.filter((r) => r.action === 'switch-account').length;
+
+                // 5) Inline label edit disables drag handles & move buttons
+                const editBtn3 = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-3"] .ag-as-edit-btn');
+                editBtn3.click();
+                await waitTick(20);
+                const editInputPresent = Boolean(document.querySelector('#ag-as-popover .ag-as-label-input'));
+                const handlesAllDisabledDuringEdit = Array.from(document.querySelectorAll('#ag-as-popover .ag-as-drag-handle')).every((b) => b.disabled);
+                const movesAllDisabledDuringEdit = Array.from(document.querySelectorAll('#ag-as-popover .ag-as-move-btn')).every((b) => b.disabled);
+                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+                await waitTick(20);
+                const editClosedByEsc = !document.querySelector('#ag-as-popover .ag-as-label-input');
+
+                // 6) API failure rollback + error toast
+                const orderBeforeFail = getDomIds();
+                failNextReorder = true;
+                reorderDelayMs = 25;
+                const failPromise = api.moveAccount('qa-ord-1', -1);
+                const optimisticDuringFail = getDomIds();
+                const failRes = await failPromise;
+                await waitTick(30);
+                const orderAfterFail = getDomIds();
+                const errorToastShown = document.getElementById('ag-as-toast')?.getAttribute('data-tone') === 'error';
+                reorderDelayMs = 0;
+
+                // 7) Rapid consecutive reorders coalescing
+                reorderDelayMs = 30;
+                const pA = api.moveAccount('qa-ord-1', -1); // [qa-ord-3, qa-ord-1, qa-ord-2]
+                const pB = api.moveAccount('qa-ord-1', -1); // [qa-ord-1, qa-ord-3, qa-ord-2]
+                await Promise.all([pA, pB]);
+                await waitTick(40);
+                const afterCoalesceIds = getDomIds();
+                reorderDelayMs = 0;
+
+                // 8) Normal click on non-active row (after suppress window expires) triggers switch-account
+                await waitTick(280);
+                const switchesBeforeClick = rpcLog.filter((r) => r.action === 'switch-account').length;
+                document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-3"] .ag-as-row-main').click();
+                await waitTick(40);
+                const switchesAfterClick = rpcLog.filter((r) => r.action === 'switch-account').length;
+
+                // 9) Single-account state hides drag handles and move buttons
+                api.openPopover();
+                await waitTick(20);
+                serverAccounts = [serverAccounts[0]];
+                window.__agAccountSwitcherOnUpdate({ ok: true, accounts: serverAccounts.slice(), activeId: serverAccounts[0].id });
+                await waitTick(20);
+                const singleHandles = document.querySelectorAll('#ag-as-popover .ag-as-drag-handle').length;
+                const singleMoves = document.querySelectorAll('#ag-as-popover .ag-as-move-btn').length;
+
+                return {
+                  isHost: true,
+                  initialDom,
+                  firstUpDisabled,
+                  lastDownDisabled,
+                  handleCount,
+                  afterUpOptimistic,
+                  afterUpConfirmed,
+                  afterKeyDown,
+                  focusPreservedOnHandle,
+                  afterAltUp,
+                  draggingClassActive,
+                  dropIndicatorActive,
+                  afterDragIds,
+                  dragTriggeredSwitch: switchesAfterDrag > switchesBeforeDrag,
+                  editInputPresent,
+                  handlesAllDisabledDuringEdit,
+                  movesAllDisabledDuringEdit,
+                  editClosedByEsc,
+                  orderBeforeFail,
+                  optimisticDuringFail,
+                  failOk: failRes?.ok,
+                  orderAfterFail,
+                  errorToastShown,
+                  afterCoalesceIds,
+                  normalClickTriggeredSwitch: switchesAfterClick > switchesBeforeClick,
+                  singleHandles,
+                  singleMoves,
+                };
+              } finally {
+                window.__agAccountSwitcherCall = origCall;
+                api.closePopover();
+                const toastNode = document.getElementById('ag-as-toast');
+                if (toastNode && toastNode.parentNode) toastNode.parentNode.removeChild(toastNode);
+                await api.refresh().catch(() => {});
+              }
+            })()`,
+            true,
+            10000
+          );
+
+          if (!res?.isHost) continue;
+          ranInteractive = true;
+
+          assert.deepEqual(res.initialDom, ['qa-ord-1', 'qa-ord-2', 'qa-ord-3']);
+          assert.equal(res.firstUpDisabled, true, 'First row move-up must be disabled');
+          assert.equal(res.lastDownDisabled, true, 'Last row move-down must be disabled');
+          assert.equal(res.handleCount, 3, 'Expected 3 drag handles for 3 accounts');
+          assert.deepEqual(res.afterUpOptimistic, ['qa-ord-2', 'qa-ord-1', 'qa-ord-3'], 'Move-up must reorder optimistically');
+          assert.deepEqual(res.afterUpConfirmed, ['qa-ord-2', 'qa-ord-1', 'qa-ord-3'], 'Move-up must persist after RPC');
+          assert.deepEqual(res.afterKeyDown, ['qa-ord-1', 'qa-ord-2', 'qa-ord-3'], 'ArrowDown on drag handle must move row down');
+          assert.equal(res.focusPreservedOnHandle, true, 'Keyboard reorder must restore focus to moved row drag handle');
+          assert.deepEqual(res.afterAltUp, ['qa-ord-1', 'qa-ord-3', 'qa-ord-2'], 'Alt+ArrowUp on row-main must move row up');
+          assert.equal(res.draggingClassActive, true, 'Pointer drag must set .is-dragging-list on popover');
+          assert.equal(res.dropIndicatorActive, true, 'Pointer drag must render drop target indicator');
+          assert.deepEqual(res.afterDragIds, ['qa-ord-3', 'qa-ord-2', 'qa-ord-1'], 'Pointer drag-drop must move row to bottom');
+          assert.equal(res.dragTriggeredSwitch, false, 'Trailing click after drag must NOT trigger switch-account');
+          assert.equal(res.editInputPresent, true, 'Inline label edit input did not mount');
+          assert.equal(res.handlesAllDisabledDuringEdit, true, 'Drag handles must be disabled during inline label edit');
+          assert.equal(res.movesAllDisabledDuringEdit, true, 'Move buttons must be disabled during inline label edit');
+          assert.equal(res.editClosedByEsc, true, 'Escape must cancel inline label edit');
+          assert.deepEqual(res.optimisticDuringFail, ['qa-ord-3', 'qa-ord-1', 'qa-ord-2'], 'Optimistic reorder did not apply before RPC failure');
+          assert.equal(res.failOk, false, 'Simulated failure should return ok=false');
+          assert.deepEqual(res.orderAfterFail, res.orderBeforeFail, 'Failed reorder must cleanly roll back to previous order');
+          assert.equal(res.errorToastShown, true, 'Failed reorder must display error toast');
+          assert.deepEqual(res.afterCoalesceIds, ['qa-ord-1', 'qa-ord-3', 'qa-ord-2'], 'Rapid consecutive reorders must coalesce cleanly');
+          assert.equal(res.normalClickTriggeredSwitch, true, 'Normal click on non-active row must still trigger switch-account');
+          assert.equal(res.singleHandles, 0, 'Single-account list must hide drag handles');
+          assert.equal(res.singleMoves, 0, 'Single-account list must hide move buttons');
+          assert.equal(pageExceptions.length, 0, `Page exceptions during interactive UI test: ${pageExceptions.join('; ')}`);
+
+          interactiveSummary = 'Drag-drop, move buttons, Arrow/Alt+Arrow keyboard + focus, click-vs-drag guard, edit disable, rollback toast, coalescing & single-account hiding verified';
+          break;
+        } finally {
+          session.close();
+        }
+      }
+
+      assert.ok(ranInteractive, 'No eligible live Antigravity host found for interactive UI reorder verification');
+      return interactiveSummary;
     });
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

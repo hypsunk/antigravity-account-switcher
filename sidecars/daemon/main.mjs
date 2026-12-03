@@ -12,10 +12,12 @@ import {
   redactSecrets,
   resolvePaths,
   resolvePowerShellExe,
+  setAccountOrder,
   setConfig,
   setLabel,
 } from './cockpit-store.mjs';
 import { switchAccountNative } from './native-switcher.mjs';
+import { refreshAllQuotasLive } from './quota-refresher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -274,12 +276,39 @@ export async function handleRpcRequest(parsed, opts = {}) {
       const data = await listAccounts(storeOpts);
       return { ok: true, ...data };
     }
+    case 'refresh-live': {
+      console.error('[account-switcher] refresh-live started');
+      try {
+        const res = await refreshAllQuotasLive({
+          ...storeOpts,
+          ...(opts.refreshOpts || {}),
+        });
+        console.error(
+          `[account-switcher] refresh-live done (ok=${Boolean(res.ok)}, refreshed=${res.refreshedCount}/${res.totalCount}, cached=${res.cachedCount || 0}, failed=${res.failedCount}, ms=${res.elapsedMs})`
+        );
+        return res;
+      } catch (err) {
+        console.error(`[account-switcher] refresh-live error: ${redactSecrets(err?.message || err)}`);
+        throw err;
+      }
+    }
     case 'set-label': {
       const accountId = payload.accountId ?? parsed?.accountId;
       const label = payload.label ?? parsed?.label;
       const res = setLabel(accountId, label, storeOpts);
       const data = await listAccounts(storeOpts);
       return { ok: true, updatedId: res.accountId, updatedLabel: res.label, ...data };
+    }
+    case 'reorder-accounts': {
+      const accountIds =
+        payload.accountIds !== undefined ? payload.accountIds : parsed?.accountIds;
+      try {
+        const res = setAccountOrder(accountIds, storeOpts);
+        const data = await listAccounts(storeOpts);
+        return { ok: true, order: res.order, ...data };
+      } catch (err) {
+        return { ok: false, error: redactSecrets(err?.message || 'Invalid account order') };
+      }
     }
     case 'get-config': {
       return { ok: true, config: getConfig(storeOpts) };
@@ -425,6 +454,7 @@ export class AccountSwitcherDaemon {
       path.join(__dirname, 'main.mjs'),
       path.join(__dirname, 'native-switcher.mjs'),
       path.join(__dirname, 'cockpit-store.mjs'),
+      path.join(__dirname, 'quota-refresher.mjs'),
     ];
     return files
       .map((f) => {
@@ -444,6 +474,7 @@ export class AccountSwitcherDaemon {
       paths.sqlitePath,
       `${paths.sqlitePath}-wal`,
       paths.labelsFile,
+      paths.orderFile,
       paths.currentAccountPath,
       paths.cacheDir,
     ];
@@ -639,7 +670,10 @@ export class AccountSwitcherDaemon {
       }
       entry.rpcCompletedCount = (entry.rpcCompletedCount || 0) + 1;
 
-      if (result?.ok && ['set-label', 'set-config', 'switch-account'].includes(parsed?.action)) {
+      if (result?.ok && ['set-label', 'set-config', 'switch-account', 'refresh-live', 'reorder-accounts'].includes(parsed?.action)) {
+        if (this._lastWatchSig) {
+          this._lastWatchSig = this._computeWatchFilesSignature();
+        }
         await this._broadcastAccountUpdate(entry, result);
       }
     })();

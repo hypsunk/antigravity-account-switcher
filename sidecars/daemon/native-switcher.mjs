@@ -63,7 +63,7 @@ export function formatUtcRfc3339Micros(unixSec) {
  * Acquire a lock file respecting Cockpit Tools 0-byte advisory locks and non-empty lock files,
  * with bounded timeout so it never hangs forever.
  */
-async function acquireFileLock(lockPath, opts = {}) {
+export async function acquireFileLock(lockPath, opts = {}) {
   const timeoutMs = Number.isFinite(opts.lockTimeoutMs) ? opts.lockTimeoutMs : 4000;
   const staleMs = Number.isFinite(opts.staleLockMs) ? opts.staleLockMs : 15000;
   const sleepFn = opts.sleepFn || defaultSleep;
@@ -145,7 +145,7 @@ async function acquireFileLock(lockPath, opts = {}) {
   }
 }
 
-async function refreshOAuthToken(refreshToken, opts = {}) {
+export async function refreshOAuthToken(refreshToken, opts = {}) {
   const fetchFn = opts.fetchFn || globalThis.fetch;
   const sleepFn = opts.sleepFn || defaultSleep;
   if (typeof fetchFn !== 'function') {

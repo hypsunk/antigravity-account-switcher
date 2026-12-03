@@ -69,6 +69,9 @@ export function resolvePaths(opts = {}) {
     labelsFile: opts.labelsFile
       ? path.resolve(opts.labelsFile)
       : path.join(configDir, 'antigravity-account-switcher-labels.json'),
+    orderFile: opts.orderFile
+      ? path.resolve(opts.orderFile)
+      : path.join(configDir, 'antigravity-account-switcher-order.json'),
     configFile: opts.configFile
       ? path.resolve(opts.configFile)
       : path.join(configDir, 'antigravity-account-switcher-config.json'),
@@ -353,6 +356,113 @@ export function setLabel(accountId, label, opts = {}) {
   return { accountId: safeId, label: cleaned || null, labels };
 }
 
+const MAX_ORDER_IDS = 256;
+
+export function getAccountOrder(opts = {}) {
+  const { orderFile } = resolvePaths(opts);
+  try {
+    if (!fs.existsSync(orderFile)) return [];
+    const parsed = JSON.parse(fs.readFileSync(orderFile, 'utf8'));
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray(parsed.order)
+        ? parsed.order
+        : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+      if (typeof item !== 'string') continue;
+      const id = item.trim();
+      if (!isSafeAccountId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= MAX_ORDER_IDS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function applyAccountOrder(items, orderIds = []) {
+  if (!Array.isArray(items) || items.length <= 1) {
+    return Array.isArray(items) ? [...items] : [];
+  }
+  if (!Array.isArray(orderIds) || orderIds.length === 0) {
+    return [...items];
+  }
+  const byId = new Map();
+  for (const item of items) {
+    if (item && typeof item.id === 'string' && !byId.has(item.id)) {
+      byId.set(item.id, item);
+    }
+  }
+  const ordered = [];
+  const placed = new Set();
+  for (const rawId of orderIds) {
+    if (typeof rawId !== 'string') continue;
+    const id = rawId.trim();
+    if (!id || placed.has(id)) continue;
+    const match = byId.get(id);
+    if (!match) continue;
+    ordered.push(match);
+    placed.add(id);
+  }
+  for (const item of items) {
+    if (item && typeof item.id === 'string' && placed.has(item.id)) continue;
+    ordered.push(item);
+  }
+  return ordered;
+}
+
+export function setAccountOrder(accountIds, opts = {}) {
+  if (!Array.isArray(accountIds)) {
+    throw new Error('accountIds must be an array');
+  }
+  if (accountIds.length > MAX_ORDER_IDS) {
+    throw new Error(`Too many accountIds (max ${MAX_ORDER_IDS})`);
+  }
+  const deduped = [];
+  const seen = new Set();
+  for (const raw of accountIds) {
+    if (typeof raw !== 'string') {
+      throw new Error('Invalid accountId in accountIds');
+    }
+    const safeId = assertSafeAccountId(raw);
+    if (!seen.has(safeId)) {
+      seen.add(safeId);
+      deduped.push(safeId);
+    }
+  }
+
+  const paths = resolvePaths(opts);
+  let normalized;
+  if (deduped.length === 0) {
+    normalized = [];
+  } else {
+    const { rows } = readSqliteSummaries(paths.sqlitePath);
+    const knownIds = rows.map((r) => String(r.account_id));
+    const knownSet = new Set(knownIds);
+    const placed = new Set();
+    normalized = [];
+    for (const id of deduped) {
+      if (knownSet.has(id) && !placed.has(id)) {
+        normalized.push(id);
+        placed.add(id);
+      }
+    }
+    for (const id of knownIds) {
+      if (!placed.has(id)) {
+        normalized.push(id);
+        placed.add(id);
+      }
+    }
+  }
+
+  atomicWriteFile(paths.orderFile, JSON.stringify({ order: normalized }, null, 2) + '\n', { mode: 0o600 });
+  return { order: normalized };
+}
+
 export function parseTimestampMs(value) {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number') {
@@ -453,9 +563,22 @@ function toQuotaPercentFromPct(rawPct) {
 function findBucket(buckets, windowKey) {
   if (!Array.isArray(buckets)) return null;
   return (
-    buckets.find((b) => b && (b.window === windowKey || String(b.bucketId || '').endsWith(`-${windowKey}`))) ||
-    null
+    buckets.find((b) => {
+      if (!b) return false;
+      const w = String(b.window || '').trim().toLowerCase();
+      const id = String(b.bucketId || b.bucket_id || '').trim().toLowerCase();
+      return w === windowKey || id.endsWith(`-${windowKey}`);
+    }) || null
   );
+}
+
+function readBucketFraction(bucket, refMs) {
+  if (!bucket || typeof bucket !== 'object') return null;
+  const rawFrac = bucket.remainingFraction ?? bucket.remaining_fraction;
+  if (typeof rawFrac === 'number' && Number.isFinite(rawFrac)) return rawFrac;
+  const resetMs = parseTimestampMs(bucket.resetTime ?? bucket.reset_time);
+  if (resetMs !== null && resetMs > refMs) return 0;
+  return null;
 }
 
 /**
@@ -487,6 +610,7 @@ export function parseQuotaFromCache(email, opts = {}) {
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   const rawUpdated = Number(data?.updatedAt) || 0;
   const updatedAtMs = rawUpdated > 0 ? (rawUpdated < 1e12 ? rawUpdated * 1000 : rawUpdated) : 0;
+  const refMs = updatedAtMs || nowMs;
   const qs = data?.payload?.quota_summary || data?.quota_summary || null;
 
   let bucket5h = null;
@@ -495,60 +619,62 @@ export function parseQuotaFromCache(email, opts = {}) {
   if (qs) {
     const groups = qs.groups;
     if (Array.isArray(groups)) {
-      const preferredGroup =
-        groups.find((g) => /gemini/i.test(String(g?.displayName || ''))) ||
-        groups.find((g) => Array.isArray(g?.buckets) && g.buckets.length > 0) ||
-        null;
-      if (preferredGroup) {
-        bucket5h = findBucket(preferredGroup.buckets, '5h');
-        bucketWeekly = findBucket(preferredGroup.buckets, 'weekly');
-      }
-      if (!bucket5h || !bucketWeekly) {
-        for (const g of groups) {
-          if (!bucket5h) bucket5h = findBucket(g?.buckets, '5h');
-          if (!bucketWeekly) bucketWeekly = findBucket(g?.buckets, 'weekly');
-        }
+      const geminiGroups = groups.filter((g) => /gemini/i.test(String(g?.displayName || '')));
+      const candidateGroups =
+        geminiGroups.length > 0
+          ? geminiGroups
+          : groups.filter((g) => Array.isArray(g?.buckets) && g.buckets.length > 0);
+      for (const g of candidateGroups) {
+        if (!bucket5h) bucket5h = findBucket(g?.buckets, '5h');
+        if (!bucketWeekly) bucketWeekly = findBucket(g?.buckets, 'weekly');
       }
     } else if (groups && typeof groups === 'object') {
       bucket5h = groups['5h'] || groups.fiveHour || null;
       bucketWeekly = groups.weekly || null;
     }
-  } else {
-    const models = data?.payload?.models;
-    if (!models || typeof models !== 'object') return empty;
-    const refMs = updatedAtMs || nowMs;
-    const WINDOW_SPLIT_MS = 12 * 3600 * 1000;
-    let rank5h = -1;
-    let rankWeekly = -1;
-    for (const [modelId, meta] of Object.entries(models)) {
-      if (!meta || meta.disabled || !meta.quotaInfo) continue;
-      if (!/^gemini-/i.test(modelId) || /image|audio/i.test(modelId)) continue;
-      const frac = meta.quotaInfo.remainingFraction;
-      const resetMs = parseTimestampMs(meta.quotaInfo.resetTime);
-      if (typeof frac !== 'number' || !Number.isFinite(frac) || resetMs === null) continue;
-      const rank = /^gemini-4-/i.test(modelId) ? 3 : /^gemini-3/i.test(modelId) ? 2 : 1;
-      const spanMs = resetMs - refMs;
-      if (spanMs > WINDOW_SPLIT_MS) {
-        if (rank > rankWeekly) {
-          rankWeekly = rank;
-          bucketWeekly = { remainingFraction: frac, resetTime: resetMs };
-        }
-      } else {
-        if (rank > rank5h) {
-          rank5h = rank;
-          bucket5h = { remainingFraction: frac, resetTime: resetMs };
-        }
-      }
-    }
-    if (!bucket5h && !bucketWeekly) return empty;
   }
 
-  const reset5hAtMs = parseTimestampMs(bucket5h?.resetTime);
-  const resetWeeklyAtMs = parseTimestampMs(bucketWeekly?.resetTime);
+  if (!bucket5h || !bucketWeekly) {
+    const models = data?.payload?.models;
+    if (models && typeof models === 'object') {
+      const WINDOW_SPLIT_MS = 12 * 3600 * 1000;
+      let rank5h = -1;
+      let rankWeekly = -1;
+      let modelBucket5h = null;
+      let modelBucketWeekly = null;
+      for (const [modelId, meta] of Object.entries(models)) {
+        if (!meta || meta.disabled || !meta.quotaInfo) continue;
+        if (!/^gemini-/i.test(modelId) || /image|audio/i.test(modelId)) continue;
+        const resetMs = parseTimestampMs(meta.quotaInfo.resetTime ?? meta.quotaInfo.reset_time);
+        const frac = readBucketFraction(meta.quotaInfo, refMs);
+        if (frac === null || resetMs === null) continue;
+        const rank = /^gemini-4-/i.test(modelId) ? 3 : /^gemini-3/i.test(modelId) ? 2 : 1;
+        const spanMs = resetMs - refMs;
+        if (spanMs > WINDOW_SPLIT_MS) {
+          if (rank > rankWeekly) {
+            rankWeekly = rank;
+            modelBucketWeekly = { remainingFraction: frac, resetTime: resetMs };
+          }
+        } else {
+          if (rank > rank5h) {
+            rank5h = rank;
+            modelBucket5h = { remainingFraction: frac, resetTime: resetMs };
+          }
+        }
+      }
+      if (!bucket5h && modelBucket5h) bucket5h = modelBucket5h;
+      if (!bucketWeekly && modelBucketWeekly) bucketWeekly = modelBucketWeekly;
+    }
+  }
+
+  if (!bucket5h && !bucketWeekly) return empty;
+
+  const reset5hAtMs = parseTimestampMs(bucket5h?.resetTime ?? bucket5h?.reset_time);
+  const resetWeeklyAtMs = parseTimestampMs(bucketWeekly?.resetTime ?? bucketWeekly?.reset_time);
 
   return {
-    quota5h: toQuotaPercentFromFraction(bucket5h?.remainingFraction),
-    quotaWeekly: toQuotaPercentFromFraction(bucketWeekly?.remainingFraction),
+    quota5h: toQuotaPercentFromFraction(readBucketFraction(bucket5h, refMs)),
+    quotaWeekly: toQuotaPercentFromFraction(readBucketFraction(bucketWeekly, refMs)),
     reset5h: formatResetTime(reset5hAtMs, nowMs),
     resetWeekly: formatResetTime(resetWeeklyAtMs, nowMs),
     reset5hAtMs,
@@ -767,7 +893,7 @@ public static class AgCredReader {
   return promise;
 }
 
-function readSqliteSummaries(sqlitePath) {
+export function readSqliteSummaries(sqlitePath) {
   if (!fs.existsSync(sqlitePath)) {
     return { rows: [], indexCurrentId: null };
   }
@@ -824,6 +950,7 @@ function readSqliteSummaries(sqlitePath) {
 export async function listAccounts(opts = {}) {
   const paths = resolvePaths(opts);
   const labels = getLabels(opts);
+  const savedOrder = getAccountOrder(opts);
   const config = getConfig(opts);
   const { rows, indexCurrentId } = readSqliteSummaries(paths.sqlitePath);
 
@@ -867,6 +994,7 @@ export async function listAccounts(opts = {}) {
     ? sha256Hex(normalizeEmailForHash(currentAccountFile.email))
     : null;
   const lastSwitchedById = new Map();
+  const cacheUpdatedById = new Map();
   const intermediate = rows.map((row, idx) => {
     const id = String(row.account_id);
     const normEmail = normalizeEmailForHash(row.email);
@@ -875,29 +1003,30 @@ export async function listAccounts(opts = {}) {
     const customLabel = labels[id] || '';
     const emailHash = sha256Hex(normEmail);
     const cacheQuota = parseQuotaFromCache(row.email, opts);
+    if (cacheQuota.updatedAtMs > 0) {
+      cacheUpdatedById.set(id, cacheQuota.updatedAtMs);
+    }
     const histQuota = parseQuotaFromUsageHistory(usageHistoryMap.get(normEmail), nowMs);
 
+    const cacheHasAnyQuota = cacheQuota.quota5h !== null || cacheQuota.quotaWeekly !== null;
+    const histHasAnyQuota = Boolean(
+      histQuota && (histQuota.quota5h !== null || histQuota.quotaWeekly !== null)
+    );
     const useHist =
-      histQuota &&
-      histQuota.quota5h !== null &&
-      (histQuota.updatedAtMs >= cacheQuota.updatedAtMs || cacheQuota.quota5h === null);
+      histHasAnyQuota && (!cacheHasAnyQuota || histQuota.updatedAtMs >= cacheQuota.updatedAtMs);
 
     const rawQuota5h = useHist ? histQuota.quota5h : cacheQuota.quota5h;
     const rawQuotaWeekly = useHist
       ? histQuota.quotaWeekly ?? cacheQuota.quotaWeekly
-      : cacheQuota.quotaWeekly ?? histQuota?.quotaWeekly ?? null;
-    const rawReset5h = useHist
-      ? histQuota.reset5h ?? cacheQuota.reset5h
-      : cacheQuota.reset5h ?? histQuota?.reset5h ?? null;
+      : cacheQuota.quotaWeekly;
+    const rawReset5h = useHist ? histQuota.reset5h : cacheQuota.reset5h;
     const rawResetWeekly = useHist
-      ? histQuota.resetWeekly ?? cacheQuota.resetWeekly
-      : cacheQuota.resetWeekly ?? histQuota?.resetWeekly ?? null;
-    const rawReset5hAtMs = useHist
-      ? histQuota.reset5hAtMs ?? cacheQuota.reset5hAtMs
-      : cacheQuota.reset5hAtMs ?? histQuota?.reset5hAtMs ?? null;
+      ? histQuota.resetWeekly ?? (histQuota.quotaWeekly === null ? cacheQuota.resetWeekly : null)
+      : cacheQuota.resetWeekly;
+    const rawReset5hAtMs = useHist ? histQuota.reset5hAtMs : cacheQuota.reset5hAtMs;
     const rawResetWeeklyAtMs = useHist
-      ? histQuota.resetWeeklyAtMs ?? cacheQuota.resetWeeklyAtMs
-      : cacheQuota.resetWeeklyAtMs ?? histQuota?.resetWeeklyAtMs ?? null;
+      ? histQuota.resetWeeklyAtMs ?? (histQuota.quotaWeekly === null ? cacheQuota.resetWeeklyAtMs : null)
+      : cacheQuota.resetWeeklyAtMs;
     const resolvedQuota = resolveEffectiveWindowQuota(
       {
         quota5h: rawQuota5h,
@@ -975,6 +1104,7 @@ export async function listAccounts(opts = {}) {
     matchedByCurrentFileId ||
     (intermediate[0]?.id ?? null);
   const activeLastSwitchedAt = activeId ? lastSwitchedById.get(activeId) || 0 : 0;
+  const activeCacheUpdatedAtMs = activeId ? cacheUpdatedById.get(activeId) || 0 : 0;
   const snapUpdatedMs = Number(cliSnapshot?.updatedAtMs) || 0;
   const snapDataMs = Number(cliSnapshot?.quotas?.meta?.fetchedAtMs) || snapUpdatedMs;
   const snapActivePool = cliSnapshot?.quotas?.activePool || null;
@@ -986,7 +1116,8 @@ export async function listAccounts(opts = {}) {
     snapOfficialOk &&
     snapDataMs > 0 &&
     nowMs - snapDataMs <= 30 * 60 * 1000 &&
-    snapDataMs >= activeLastSwitchedAt * 1000;
+    snapDataMs >= activeLastSwitchedAt * 1000 &&
+    !(activeCacheUpdatedAtMs > snapDataMs + 5 * 60 * 1000);
 
   const accounts = intermediate.map((item) => {
     const isCurrent = Boolean(activeId && item.id === activeId);
@@ -1041,8 +1172,10 @@ export async function listAccounts(opts = {}) {
     };
   });
 
+  const orderedAccounts = applyAccountOrder(accounts, savedOrder);
+
   return {
-    accounts,
+    accounts: orderedAccounts,
     activeId,
     config,
   };
