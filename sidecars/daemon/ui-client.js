@@ -198,11 +198,13 @@
     activeId: null,
     liveQuota: null, // { quota5h, quotaWeekly, reset5h, resetWeekly, updatedAtMs }
     loading: true,
+    isRefreshing: false,
     isSwitching: false,
     switchingTargetId: null,
     popoverOpen: false,
     editingAccountId: null,
     editingDraft: '',
+    editingSessionId: 0,
     toast: null, // { message, tone: 'info' | 'error' }
   };
 
@@ -257,10 +259,15 @@
   function parseResetMs(val) {
     if (val === null || val === undefined || val === '') return null;
     if (typeof val === 'number') {
-      return Number.isFinite(val) && val > 0 ? Math.floor(val) : null;
+      if (!Number.isFinite(val) || val <= 0) return null;
+      const ms = val >= 1e9 && val < 1e12 ? val * 1000 : val;
+      return Math.floor(ms);
     }
     if (typeof val === 'string') {
       const trimmed = val.trim();
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        return parseResetMs(Number(trimmed));
+      }
       if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) {
         const ms = Date.parse(trimmed);
         return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : null;
@@ -274,10 +281,10 @@
     const now = typeof nowMs === 'number' ? nowMs : Date.now();
     const targetMs = parseResetMs(val);
     if (targetMs !== null) {
-      const diffSec = Math.floor((targetMs - now) / 1000);
-      if (diffSec <= 0) return 'Hazır';
-      if (diffSec < 60) return '<1m';
-      const mins = Math.floor(diffSec / 60);
+      const diffMs = targetMs - now;
+      if (diffMs <= 0) return 'Hazır';
+      if (diffMs < 60000) return '<1m';
+      const mins = Math.floor(diffMs / 60000);
       if (mins < 60) return `${mins}m`;
       const hours = Math.floor(mins / 60);
       const remMins = mins % 60;
@@ -331,29 +338,51 @@
     return (acc.label || acc.defaultLabel || 'Hesap').trim();
   }
 
+  function isAccountActive(acc) {
+    if (!acc) return false;
+    return state.activeId ? acc.id === state.activeId : !!acc.isCurrent;
+  }
+
   function getEffectiveQuota(acc, nowMs) {
     const now = typeof nowMs === 'number' ? nowMs : Date.now();
     if (!acc) {
       return state.liveQuota || { quota5h: null, quotaWeekly: null, reset5h: null, resetWeekly: null };
     }
-    const isAct = acc.id === state.activeId || !!acc.isCurrent;
+    const isAct = isAccountActive(acc);
     const lq = isAct ? state.liveQuota : null;
-    let q5 =
-      lq && lq.quota5h !== null && lq.quota5h !== undefined
-        ? lq.quota5h
-        : (acc.quota5h ?? null);
-    let qW =
-      lq && lq.quotaWeekly !== null && lq.quotaWeekly !== undefined
-        ? lq.quotaWeekly
-        : (acc.quotaWeekly ?? null);
-    const r5Ms = parseResetMs(lq?.reset5h) ?? parseResetMs(acc.reset5hAtMs) ?? parseResetMs(acc.reset5h);
-    const rWMs = parseResetMs(lq?.resetWeekly) ?? parseResetMs(acc.resetWeeklyAtMs) ?? parseResetMs(acc.resetWeekly);
+    const hasLive5h = Boolean(lq && lq.quota5h !== null && lq.quota5h !== undefined);
+    const hasLiveWk = Boolean(lq && lq.quotaWeekly !== null && lq.quotaWeekly !== undefined);
+    let q5 = hasLive5h ? lq.quota5h : (acc.quota5h ?? null);
+    let qW = hasLiveWk ? lq.quotaWeekly : (acc.quotaWeekly ?? null);
+
+    const lqR5Ms = parseResetMs(lq?.reset5h);
+    const lqRWMs = parseResetMs(lq?.resetWeekly);
+    let r5Ms = lqR5Ms ?? parseResetMs(acc.reset5hAtMs) ?? parseResetMs(acc.reset5h);
+    let rWMs = lqRWMs ?? parseResetMs(acc.resetWeeklyAtMs) ?? parseResetMs(acc.resetWeekly);
+
+    const staleDisk5h =
+      !lqR5Ms &&
+      r5Ms !== null &&
+      r5Ms <= now &&
+      hasLive5h &&
+      lq.quota5h < 100 &&
+      (lq.updatedAtMs || 0) > r5Ms;
+    const staleDiskWk =
+      !lqRWMs &&
+      rWMs !== null &&
+      rWMs <= now &&
+      hasLiveWk &&
+      lq.quotaWeekly < 100 &&
+      (lq.updatedAtMs || 0) > rWMs;
+
+    if (staleDisk5h) r5Ms = null;
+    if (staleDiskWk) rWMs = null;
 
     const weeklyExpired = Boolean(rWMs && rWMs <= now);
     const fiveExpired = Boolean(r5Ms && r5Ms <= now);
 
-    let r5 = r5Ms ? formatResetTime(r5Ms, now) : (lq?.reset5h || acc.reset5h || null);
-    let rW = rWMs ? formatResetTime(rWMs, now) : (lq?.resetWeekly || acc.resetWeekly || null);
+    let r5 = r5Ms ? formatResetTime(r5Ms, now) : (staleDisk5h ? null : (lq?.reset5h || acc.reset5h || null));
+    let rW = rWMs ? formatResetTime(rWMs, now) : (staleDiskWk ? null : (lq?.resetWeekly || acc.resetWeekly || null));
 
     if (weeklyExpired) {
       if (qW !== null || q5 !== null) {
@@ -407,18 +436,40 @@
   function readPrismWindowPct(winObj) {
     if (!winObj || winObj.available === false || winObj.disabled) return null;
     if (winObj.expired) return 100;
-    const v = +(winObj.remaining ?? winObj.remainingFraction);
-    if (!Number.isFinite(v) || v < 0 || v > 1) return null;
-    return Math.max(0, Math.min(100, Math.round(v * 100)));
+    const raw = winObj.remaining ?? winObj.remainingFraction;
+    if (raw !== null && raw !== undefined && raw !== '') {
+      const v = Number(raw);
+      if (Number.isFinite(v) && v >= 0 && v <= 1) {
+        return Math.max(0, Math.min(100, Math.round(v * 100)));
+      }
+    }
+    const pct = winObj.remainingPct;
+    if (pct !== null && pct !== undefined && pct !== '') {
+      const p = Number(pct);
+      if (Number.isFinite(p) && p >= 0 && p <= 100) {
+        return Math.max(0, Math.min(100, Math.round(p)));
+      }
+    }
+    return null;
   }
 
   function applyLiveQuota(patch) {
     if (destroyed || !patch) return;
+    const now = Date.now();
     const prev = state.liveQuota || {};
     const next5h = patch.quota5h !== undefined && patch.quota5h !== null ? patch.quota5h : (prev.quota5h ?? null);
     const nextWk = patch.quotaWeekly !== undefined && patch.quotaWeekly !== null ? patch.quotaWeekly : (prev.quotaWeekly ?? null);
-    const nextR5 = patch.reset5h || prev.reset5h || null;
-    const nextRW = patch.resetWeekly || prev.resetWeekly || null;
+    let nextR5 = patch.reset5h || prev.reset5h || null;
+    let nextRW = patch.resetWeekly || prev.resetWeekly || null;
+
+    if (!patch.reset5h && nextR5 && next5h !== null && next5h < 100) {
+      const prevR5Ms = parseResetMs(nextR5);
+      if (prevR5Ms !== null && prevR5Ms <= now) nextR5 = null;
+    }
+    if (!patch.resetWeekly && nextRW && nextWk !== null && nextWk < 100) {
+      const prevRWMs = parseResetMs(nextRW);
+      if (prevRWMs !== null && prevRWMs <= now) nextRW = null;
+    }
 
     if (next5h === null && nextWk === null) return;
     const changed =
@@ -432,7 +483,7 @@
       quotaWeekly: nextWk,
       reset5h: nextR5,
       resetWeekly: nextRW,
-      updatedAtMs: Date.now(),
+      updatedAtMs: now,
     };
 
     if (changed) {
@@ -458,8 +509,8 @@
     applyLiveQuota({
       quota5h,
       quotaWeekly,
-      reset5h: typeof w5?.resetAt === 'string' ? w5.resetAt : null,
-      resetWeekly: typeof wW?.resetAt === 'string' ? wW.resetAt : null,
+      reset5h: w5?.resetAt ?? w5?.resetTime ?? null,
+      resetWeekly: wW?.resetAt ?? wW?.resetTime ?? null,
     });
     return true;
   }
@@ -516,11 +567,7 @@
         if (!destroyed) syncFromPulseShadowDom();
       });
       pulseObservedHost = host;
-      if (fiveEl) pulseShadowObs.observe(fiveEl, { childList: true, characterData: true, subtree: true });
-      if (weekEl) pulseShadowObs.observe(weekEl, { childList: true, characterData: true, subtree: true });
-      if (!fiveEl && !weekEl) {
-        pulseShadowObs.observe(sr, { childList: true, characterData: true, subtree: true });
-      }
+      pulseShadowObs.observe(sr, { childList: true, characterData: true, subtree: true });
     }
     return true;
   }
@@ -590,7 +637,9 @@
       const cidMatch = (window.location?.pathname || '').match(/\/c\/([\da-f-]{36})/i);
       const cid = cidMatch ? cidMatch[1] : null;
       const snap = await Promise.race([
-        Promise.resolve(metricsHost.getMetrics({ conversationId: cid, force: false })).catch(() => null),
+        Promise.resolve()
+          .then(() => metricsHost.getMetrics({ conversationId: cid, force: false }))
+          .catch(() => null),
         new Promise((r) => setTimeout(() => r(null), 1500)),
       ]);
       if (!destroyed && snap) {
@@ -843,6 +892,8 @@
     #${POPOVER_ID} {
       position: fixed;
       z-index: 99999;
+      display: flex;
+      flex-direction: column;
       width: 324px;
       max-width: calc(100vw - 16px);
       background: var(--ag-cs-popover-bg, var(--popover, var(--card, #1B1D25)));
@@ -873,6 +924,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-shrink: 0;
       gap: 8px;
       padding: 4px 14px 6px 10px;
       margin-bottom: 4px;
@@ -932,6 +984,7 @@
       display: grid;
       grid-template-columns: minmax(0, 1fr) 54px 54px 24px;
       align-items: center;
+      flex-shrink: 0;
       gap: 6px;
       padding: 2px 14px 4px 10px;
       font-family: var(--ag-cs-mono-stack, var(--font-mono, 'Google Sans Code', 'Cascadia Code', Consolas, ui-monospace, monospace));
@@ -949,6 +1002,8 @@
     #${POPOVER_ID} .ag-as-list {
       display: flex;
       flex-direction: column;
+      flex: 0 1 auto;
+      min-height: 0;
       gap: 2px;
       max-height: 270px;
       overflow-y: auto;
@@ -1192,6 +1247,7 @@
     if (destroyed) return;
     const existing = document.getElementById(STYLE_ID);
     if (existing) {
+      if (existing.textContent !== CSS_TEXT) existing.textContent = CSS_TEXT;
       styleEl = existing;
       return;
     }
@@ -1366,6 +1422,10 @@
 
     const alreadyValid =
       settingsBtn === targetSettings &&
+      footerContainer &&
+      footerContainer.isConnected &&
+      footerContainer.getAttribute(FOOTER_ATTR) === '1' &&
+      settingsBtn.getAttribute(SETTINGS_ATTR) === '1' &&
       triggerBtn &&
       triggerBtn.isConnected &&
       labelSlot &&
@@ -1470,19 +1530,24 @@
     const anchor = (collapsed ? triggerBtn : footerContainer || triggerBtn) || settingsBtn;
     if (!anchor || !anchor.getBoundingClientRect) return;
     const rect = anchor.getBoundingClientRect();
-    const popWidth = 324;
+    if (rect.width === 0 && rect.height === 0) return;
     const margin = 8;
+    const popWidth = Math.min(324, Math.max(160, window.innerWidth - margin * 2));
 
     if (collapsed) {
-      const left = Math.min(window.innerWidth - popWidth - margin, Math.max(margin, rect.right + 8));
-      const bottom = Math.max(margin, window.innerHeight - rect.bottom);
+      const desiredLeft = rect.right + 8;
+      const left = Math.max(margin, Math.min(window.innerWidth - popWidth - margin, desiredLeft));
+      const bottom = Math.max(margin, Math.min(window.innerHeight - 120, window.innerHeight - rect.bottom));
       popoverEl.style.left = `${Math.round(left)}px`;
       popoverEl.style.bottom = `${Math.round(bottom)}px`;
+      popoverEl.style.maxHeight = `${Math.max(120, Math.round(window.innerHeight - bottom - margin))}px`;
     } else {
-      const left = Math.min(window.innerWidth - popWidth - margin, Math.max(margin, rect.left));
-      const bottom = Math.max(margin, window.innerHeight - rect.top + 6);
+      const desiredLeft = rect.left;
+      const left = Math.max(margin, Math.min(window.innerWidth - popWidth - margin, desiredLeft));
+      const bottom = Math.max(margin, Math.min(window.innerHeight - 120, window.innerHeight - rect.top + 6));
       popoverEl.style.left = `${Math.round(left)}px`;
       popoverEl.style.bottom = `${Math.round(bottom)}px`;
+      popoverEl.style.maxHeight = `${Math.max(120, Math.round(window.innerHeight - bottom - margin))}px`;
     }
   }
 
@@ -1491,6 +1556,7 @@
     state.popoverOpen = false;
     state.editingAccountId = null;
     state.editingDraft = '';
+    state.editingSessionId += 1;
     if (popoverEl && popoverEl.parentNode) {
       popoverEl.parentNode.removeChild(popoverEl);
     }
@@ -1525,11 +1591,12 @@
         state.loading = false;
         syncFromPulseShadowDom();
         updateFooterContent();
-        if (state.popoverOpen) renderPopover();
+        if (state.popoverOpen && !state.editingAccountId) renderPopover();
       } else if (!opts?.silent) {
         showToast(res?.error || 'Hesaplar yüklenemedi', 'error');
       }
     } catch (err) {
+      if (destroyed) return;
       state.loading = false;
       updateFooterContent();
       if (!opts?.silent) {
@@ -1539,28 +1606,44 @@
   }
 
   async function handleRefreshCache() {
+    if (destroyed || state.isRefreshing) return;
+    state.isRefreshing = true;
     try {
       const res = await rpcCall('refresh-cache', {});
       if (destroyed) return;
       if (res && res.ok && Array.isArray(res.accounts)) {
+        const nextActiveId = res.activeId || state.activeId;
+        if (state.activeId && nextActiveId && nextActiveId !== state.activeId) {
+          state.liveQuota = null;
+        }
         state.accounts = res.accounts;
-        state.activeId = res.activeId || state.activeId;
+        state.activeId = nextActiveId;
+        state.loading = false;
+        syncFromPulseShadowDom();
         updateFooterContent();
-        if (state.popoverOpen) renderPopover();
+        if (state.popoverOpen && !state.editingAccountId) renderPopover();
         showToast('Kota önbelleği yenilendi', 'info', 2000);
       } else {
         await refreshAccounts({ silent: true });
       }
     } catch {
-      await refreshAccounts({ silent: true });
+      if (!destroyed) await refreshAccounts({ silent: true });
+    } finally {
+      state.isRefreshing = false;
+      if (!destroyed && popoverEl) {
+        const btn = popoverEl.querySelector('.ag-as-icon-btn');
+        if (btn) setTimeout(() => btn.classList.remove('is-spinning'), 200);
+      }
     }
   }
 
-  async function commitLabelEdit(accountId, rawValue) {
+  async function commitLabelEdit(accountId, rawValue, sessionId) {
     if (state.editingAccountId !== accountId) return;
+    if (typeof sessionId === 'number' && state.editingSessionId !== sessionId) return;
     const trimmed = String(rawValue || '').trim().slice(0, 40);
     state.editingAccountId = null;
     state.editingDraft = '';
+    state.editingSessionId += 1;
     renderPopover();
 
     try {
@@ -1570,12 +1653,12 @@
         if (Array.isArray(res.accounts)) state.accounts = res.accounts;
         if (res.activeId) state.activeId = res.activeId;
         updateFooterContent();
-        if (state.popoverOpen) renderPopover();
+        if (state.popoverOpen && !state.editingAccountId) renderPopover();
       } else {
         showToast(res?.error || 'Etiket kaydedilemedi', 'error');
       }
     } catch (err) {
-      showToast(err?.message || 'Etiket kaydedilemedi', 'error');
+      if (!destroyed) showToast(err?.message || 'Etiket kaydedilemedi', 'error');
     }
   }
 
@@ -1583,12 +1666,13 @@
     if (!state.editingAccountId) return;
     state.editingAccountId = null;
     state.editingDraft = '';
+    state.editingSessionId += 1;
     if (state.popoverOpen) renderPopover();
   }
 
   async function handleSwitchAccount(acc) {
     if (!acc || acc.disabled || state.isSwitching) return;
-    if (acc.id === state.activeId || acc.isCurrent) {
+    if (isAccountActive(acc)) {
       closePopover();
       return;
     }
@@ -1635,7 +1719,7 @@
       state.switchingTargetId = null;
       if (!destroyed) {
         updateFooterContent();
-        if (state.popoverOpen) renderPopover();
+        if (state.popoverOpen && !state.editingAccountId) renderPopover();
       }
     }
   }
@@ -1665,7 +1749,7 @@
     const title = createEl('span', 'ag-as-pop-title');
     title.textContent = 'Hesaplar';
 
-    const refreshBtn = createEl('button', 'ag-as-icon-btn', {
+    const refreshBtn = createEl('button', `ag-as-icon-btn${state.isRefreshing ? ' is-spinning' : ''}`, {
       type: 'button',
       title: 'Yenile',
       'aria-label': 'Yenile',
@@ -1675,9 +1759,7 @@
       e.preventDefault();
       e.stopPropagation();
       refreshBtn.classList.add('is-spinning');
-      Promise.resolve(handleRefreshCache()).finally(() => {
-        setTimeout(() => refreshBtn.classList.remove('is-spinning'), 320);
-      });
+      void handleRefreshCache();
     });
 
     head.appendChild(title);
@@ -1710,7 +1792,7 @@
     } else {
       let inputToFocus = null;
       for (const acc of state.accounts) {
-        const isAct = acc.id === state.activeId || !!acc.isCurrent;
+        const isAct = isAccountActive(acc);
         const isEditing = state.editingAccountId === acc.id;
         const row = createEl(
           'div',
@@ -1728,6 +1810,7 @@
         const nameCell = createEl('div', 'ag-as-cell-name');
         if (isEditing) {
           let cancelledByEscape = false;
+          const myEditSession = state.editingSessionId;
           const input = createEl('input', 'ag-as-label-input', {
             type: 'text',
             maxlength: '40',
@@ -1743,7 +1826,7 @@
             if (e.key === 'Enter') {
               e.preventDefault();
               e.stopPropagation();
-              commitLabelEdit(acc.id, input.value);
+              commitLabelEdit(acc.id, input.value, myEditSession);
             } else if (e.key === 'Escape') {
               e.preventDefault();
               e.stopPropagation();
@@ -1752,10 +1835,15 @@
             }
           });
           input.addEventListener('blur', () => {
-            if (cancelledByEscape) return;
+            if (cancelledByEscape || !input.isConnected) return;
             setTimeout(() => {
-              if (!destroyed && !cancelledByEscape && state.editingAccountId === acc.id) {
-                commitLabelEdit(acc.id, input.value);
+              if (
+                !destroyed &&
+                !cancelledByEscape &&
+                state.editingAccountId === acc.id &&
+                state.editingSessionId === myEditSession
+              ) {
+                commitLabelEdit(acc.id, input.value, myEditSession);
               }
             }, 120);
           });
@@ -1831,6 +1919,7 @@
             e.stopPropagation();
             state.editingAccountId = acc.id;
             state.editingDraft = acc.hasCustomLabel ? (acc.label || '') : '';
+            state.editingSessionId += 1;
             renderPopover();
           });
           row.appendChild(editBtn);
@@ -1864,8 +1953,9 @@
   function onDocumentClick(e) {
     if (!state.popoverOpen) return;
     const t = e.target;
-    if (popoverEl && popoverEl.contains(t)) return;
-    if (triggerBtn && triggerBtn.contains(t)) return;
+    const pathNodes = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    if (popoverEl && (popoverEl.contains(t) || pathNodes.includes(popoverEl))) return;
+    if (triggerBtn && (triggerBtn.contains(t) || pathNodes.includes(triggerBtn))) return;
     closePopover();
   }
 
@@ -1980,6 +2070,9 @@
 
     for (const entry of pendingRpc.values()) {
       clearTimeout(entry.timer);
+      try {
+        entry.reject(new Error('UI destroyed'));
+      } catch {}
     }
     pendingRpc.clear();
 
@@ -1996,6 +2089,14 @@
     document.querySelectorAll(`[${ROOT_ATTR}="1"]`).forEach((el) => {
       if (el.parentNode) el.parentNode.removeChild(el);
     });
+
+    if (window.__agAccountSwitcherResolve === resolveRpc) {
+      try {
+        delete window.__agAccountSwitcherResolve;
+      } catch {
+        window.__agAccountSwitcherResolve = undefined;
+      }
+    }
 
     if (window.__agAccountSwitcherOnUpdate === handlePushUpdate) {
       try {

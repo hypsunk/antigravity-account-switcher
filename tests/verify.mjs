@@ -11,8 +11,11 @@ import {
   decryptAccountEnvelope,
   encryptAccountEnvelope,
   getConfig,
+  getLabels,
   listAccounts,
   loadStorageKey,
+  parseQuotaFromCache,
+  parseTimestampMs,
   readAccountRecord,
   readWindowsCredential,
   redactSecrets,
@@ -33,7 +36,7 @@ import {
   switchAccountNative,
   writeWindowsCredential,
 } from '../sidecars/daemon/native-switcher.mjs';
-import { CdpSession, discoverActivePort, isEligibleTarget } from '../sidecars/daemon/main.mjs';
+import { AccountSwitcherDaemon, CdpSession, discoverActivePort, isEligibleTarget } from '../sidecars/daemon/main.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1045,6 +1048,117 @@ $obj = @{
       ).trim();
       assert.equal(checkTaskExists, 'CLEAN', `Tasks not cleaned up: ${checkTaskExists}`);
       return `exe=${wsResult.exeName} (${wsElapsedMs}ms), parent=${wsResult.parentName} (pid=${wsResult.parentPid}), sessionId=${wsResult.sessionId}, psFallback=ok, task=${checkTaskExists}`;
+    });
+
+    // 9. Regression suite for store, switcher, daemon watch, and manifest fixes
+    await runCheck('9. Regression checks (FREE models fallback, dedup, oversized id_token, sidecar filter, watch sig)', async () => {
+      const regDir = path.join(tmpRoot, 'regressions');
+      const { storeOpts, acc1, acc2, nowSec } = createTempCockpitFixture(regDir);
+
+      // A) parseTimestampMs unix seconds + numeric string, redactSecrets trailing hyphen, getLabels control chars
+      assert.equal(parseTimestampMs(1796321709), 1796321709000);
+      assert.equal(parseTimestampMs('1796321709000'), 1796321709000);
+      assert.equal(redactSecrets('tok="ya29.abcdefghij-"'), 'tok="[redacted-token]"');
+      fs.mkdirSync(path.dirname(storeOpts.labelsFile), { recursive: true });
+      fs.writeFileSync(storeOpts.labelsFile, JSON.stringify({ [acc1.id]: 'Bad\u0007\u0000  Label\t!' }), 'utf8');
+      assert.equal(getLabels(storeOpts)[acc1.id], 'Bad Label !');
+
+      // B) FREE account cache fallback (payload.models without quota_summary)
+      const freeEmail = 'free.user@example.com';
+      const freeHash = sha256Hex(freeEmail);
+      const updatedMs = nowSec * 1000;
+      fs.writeFileSync(
+        path.join(storeOpts.cacheDir, `${freeHash}.json`),
+        JSON.stringify({
+          updatedAt: updatedMs,
+          payload: {
+            models: {
+              'gemini-3-flash': { quotaInfo: { remainingFraction: 0.65, resetTime: new Date(updatedMs + 4 * 3600 * 1000).toISOString() } },
+              'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 0.92, resetTime: new Date(updatedMs + 6 * 86400 * 1000).toISOString() } },
+            },
+          },
+        }),
+        'utf8'
+      );
+      const freeQ = parseQuotaFromCache(freeEmail, { ...storeOpts, nowMs: updatedMs });
+      assert.equal(freeQ.quota5h, 65);
+      assert.equal(freeQ.quotaWeekly, 92);
+
+      // C) Refresh-token match wins over earlier email match + deleted indexCurrentId falls back to current_account.json + stale snapshot ignored
+      const db = new DatabaseSync(storeOpts.sqlitePath);
+      db.prepare('UPDATE account_index_state SET state = ? WHERE singleton = 1').run(
+        JSON.stringify({ source: 0, version: 1, current_id: 'deleted-nonexistent-id' })
+      );
+      db.close();
+      fs.writeFileSync(storeOpts.currentAccountPath, JSON.stringify({ email: acc2.email, updated_at: nowSec }), 'utf8');
+      fs.writeFileSync(
+        path.join(storeOpts.usageMonitorDataDir, 'cli-status-snapshot.json'),
+        JSON.stringify({
+          updatedAtMs: updatedMs,
+          quotas: { meta: { hasOfficialData: true, isStale: true }, activePool: { remainingPct: 1, weeklyRemainingPct: 1 } },
+        }),
+        'utf8'
+      );
+      const fallbackRes = await listAccounts({ ...storeOpts, nowMs: updatedMs, skipCredRead: true });
+      assert.equal(fallbackRes.activeId, acc2.id, 'Deleted indexCurrentId should fall back to current_account.json');
+      assert.equal(fallbackRes.accounts.find((a) => a.id === acc2.id)?.quota5h, 42, 'Stale snapshot must not override quota');
+
+      const priorityRes = await listAccounts({
+        ...storeOpts,
+        nowMs: updatedMs,
+        readCredFn: async () => ({
+          id_token_email: acc1.email,
+          token: { refresh_token: acc2.token.refresh_token },
+        }),
+      });
+      assert.equal(priorityRes.activeId, acc2.id, 'refresh_token hash match must take precedence over email match');
+
+      // D) Oversized id_token (>2560B) stripped gracefully so CredWriteW succeeds + fetch signal attached
+      const bigAcc = readAccountRecord(acc2.id, storeOpts).account;
+      bigAcc.token.id_token = `eyJhbGciOiJSUzI1NiJ9.${'a'.repeat(2600)}.sig`;
+      writeAccountRecord(acc2.id, bigAcc, storeOpts);
+      let capturedSignal = null;
+      let writtenCredObj = null;
+      const bigSwitch = await switchAccountNative(acc2.id, {
+        ...storeOpts,
+        nowFn: () => updatedMs,
+        launchOnSwitch: false,
+        fetchFn: async (_u, init) => {
+          capturedSignal = init?.signal || null;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'ya29.big-test', expires_in: 3600 }) };
+        },
+        credWriteFn: async (json, obj) => {
+          assert.ok(Buffer.byteLength(json, 'utf8') <= 2560);
+          writtenCredObj = obj;
+        },
+      });
+      assert.equal(bigSwitch.ok, true);
+      assert.ok(capturedSignal, 'OAuth refresh fetch must attach AbortSignal timeout');
+      assert.equal('id_token' in writtenCredObj, false, 'Oversized id_token should be omitted to stay under 2560B');
+
+      // E) Relaunch scripts filter out --import= / sidecar / .mjs processes and check ParentProcessId
+      const jsR = buildRelaunchJScript('C:\\App\\Antigravity.exe');
+      const psR = buildRelaunchPsScript('C:\\App\\Antigravity.exe');
+      for (const needle of ['--import=', '--ms-enable-electron-run-as-node', 'ParentProcessId', 'mjs']) {
+        assert.ok(jsR.includes(needle), `buildRelaunchJScript missing ${needle}`);
+        assert.ok(psR.includes(needle), `buildRelaunchPsScript missing ${needle}`);
+      }
+
+      // F) Watch signature detects in-place cache file edits
+      const daemon = new AccountSwitcherDaemon({ storeOpts });
+      const sig1 = daemon._computeWatchFilesSignature();
+      const targetCache = path.join(storeOpts.cacheDir, `${freeHash}.json`);
+      fs.writeFileSync(targetCache, fs.readFileSync(targetCache, 'utf8') + '   ', 'utf8');
+      const sig2 = daemon._computeWatchFilesSignature();
+      assert.notEqual(sig1, sig2, 'Watch signature must change on in-place cache file update');
+
+      // G) Zero legacy xnnnc username in plugin manifest & READMEs
+      for (const rel of ['plugin.json', 'README.md', 'README.en.md']) {
+        const txt = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
+        assert.equal(/xnnnc/i.test(txt), false, `${rel} still contains legacy xnnnc URL`);
+      }
+
+      return 'FREE models fallback, cred priority, stale snapshot, oversized id_token, sidecar filter, watch sig, and manifest URLs passed';
     });
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

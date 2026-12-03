@@ -64,7 +64,7 @@
 ### Option 1: One-Line PowerShell Clone (Recommended)
 
 ```powershell
-git clone https://github.com/xnnnc/antigravity-account-switcher.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-account-switcher"
+git clone https://github.com/hypsunk/antigravity-account-switcher.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-account-switcher"
 ```
 
 ### Option 2: Manual ZIP Install
@@ -105,7 +105,7 @@ git -C "$env:USERPROFILE\.gemini\config\plugins\antigravity-account-switcher" pu
 
 ### Option 2: Manual ZIP
 
-1. Download the [latest archive](https://github.com/xnnnc/antigravity-account-switcher/archive/refs/heads/main.zip).
+1. Download the [latest archive](https://github.com/hypsunk/antigravity-account-switcher/archive/refs/heads/main.zip).
 2. Extract and overwrite the existing `%USERPROFILE%\.gemini\config\plugins\antigravity-account-switcher` folder.
 
 ### Reloading After Update

@@ -28,8 +28,22 @@ export function redactSecrets(input) {
   let text = String(input ?? '');
   text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[redacted-email]');
   text = text.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/g, '[redacted-jwt]');
-  text = text.replace(/\b(?:ya29\.[A-Za-z0-9._-]{10,}|1\/\/[A-Za-z0-9._-]{10,}|GOCSPX-[A-Za-z0-9_-]{8,})\b/g, '[redacted-token]');
+  text = text.replace(/\b(?:ya29\.[A-Za-z0-9._-]{10,}|1\/\/[A-Za-z0-9._-]{10,}|GOCSPX-[A-Za-z0-9_-]{8,})/g, '[redacted-token]');
   return text;
+}
+
+export function resolvePowerShellExe() {
+  if (process.platform === 'win32') {
+    const full = path.join(
+      process.env.SystemRoot || 'C:\\Windows',
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe'
+    );
+    if (fs.existsSync(full)) return full;
+  }
+  return 'powershell.exe';
 }
 
 /**
@@ -89,7 +103,10 @@ export function atomicWriteFile(filePath, content, opts = {}) {
   try {
     fd = fs.openSync(tmpPath, 'wx', mode);
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
-    fs.writeSync(fd, buf, 0, buf.length, 0);
+    let written = 0;
+    while (written < buf.length) {
+      written += fs.writeSync(fd, buf, written, buf.length - written);
+    }
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
@@ -99,6 +116,7 @@ export function atomicWriteFile(filePath, content, opts = {}) {
 
     let renamed = false;
     let lastErr = null;
+    const waitBuf = process.platform === 'win32' ? new Int32Array(new SharedArrayBuffer(4)) : null;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
         fs.renameSync(tmpPath, resolved);
@@ -109,10 +127,18 @@ export function atomicWriteFile(filePath, content, opts = {}) {
         if (process.platform !== 'win32' || !['EBUSY', 'EPERM', 'EACCES', 'EEXIST'].includes(err?.code)) {
           throw err;
         }
+        if (waitBuf && attempt < 3) {
+          try {
+            Atomics.wait(waitBuf, 0, 0, 15 * (attempt + 1));
+          } catch {}
+        }
       }
     }
     if (!renamed) {
       if (process.platform === 'win32' && ['EBUSY', 'EPERM', 'EACCES', 'EEXIST'].includes(lastErr?.code)) {
+        if (isSymlinkSync(resolved)) {
+          throw new Error(`Refusing symbolic link target: ${path.basename(resolved)}`);
+        }
         fs.copyFileSync(tmpPath, resolved);
         try {
           fs.unlinkSync(tmpPath);
@@ -214,9 +240,14 @@ export function encryptAccountEnvelope(accountObj, keyBuf, nowSec = Math.floor(D
   };
 }
 
+export function isSafeAccountId(accountId) {
+  const id = String(accountId ?? '').trim();
+  return Boolean(id && id.length <= 128 && !/[/\\:*?"<>|\u0000-\u001f]|\.\./.test(id));
+}
+
 function assertSafeAccountId(accountId) {
   const id = String(accountId ?? '').trim();
-  if (!id || id.length > 128 || /[/\\]|\.\./.test(id)) {
+  if (!isSafeAccountId(id)) {
     throw new Error('Invalid accountId');
   }
   return id;
@@ -287,13 +318,21 @@ export function setConfig(patch = {}, opts = {}) {
   return next;
 }
 
+function sanitizeLabel(value) {
+  return String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
 export function getLabels(opts = {}) {
   const { labelsFile } = resolvePaths(opts);
   const raw = readJsonObjectSafe(labelsFile);
   const out = {};
   for (const [k, v] of Object.entries(raw)) {
     if (typeof k === 'string' && typeof v === 'string') {
-      const clean = v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40);
+      const clean = sanitizeLabel(v);
       if (clean) out[k] = clean;
     }
   }
@@ -304,11 +343,7 @@ export function setLabel(accountId, label, opts = {}) {
   const safeId = assertSafeAccountId(accountId);
   const { labelsFile } = resolvePaths(opts);
   const labels = getLabels(opts);
-  const cleaned = String(label ?? '')
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 40);
+  const cleaned = sanitizeLabel(label);
   if (!cleaned) {
     delete labels[safeId];
   } else {
@@ -321,10 +356,17 @@ export function setLabel(accountId, label, opts = {}) {
 export function parseTimestampMs(value) {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number') {
-    return Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const ms = value >= 1e9 && value < 1e12 ? value * 1000 : value;
+    return Math.floor(ms);
   }
   if (typeof value === 'string') {
-    const parsed = Date.parse(value);
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      return parseTimestampMs(Number(trimmed));
+    }
+    const parsed = Date.parse(trimmed);
     return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
   }
   return null;
@@ -446,30 +488,59 @@ export function parseQuotaFromCache(email, opts = {}) {
   const rawUpdated = Number(data?.updatedAt) || 0;
   const updatedAtMs = rawUpdated > 0 ? (rawUpdated < 1e12 ? rawUpdated * 1000 : rawUpdated) : 0;
   const qs = data?.payload?.quota_summary || data?.quota_summary || null;
-  if (!qs) return empty;
 
-  const groups = qs.groups;
   let bucket5h = null;
   let bucketWeekly = null;
 
-  if (Array.isArray(groups)) {
-    const preferredGroup =
-      groups.find((g) => /gemini/i.test(String(g?.displayName || ''))) ||
-      groups.find((g) => Array.isArray(g?.buckets) && g.buckets.length > 0) ||
-      null;
-    if (preferredGroup) {
-      bucket5h = findBucket(preferredGroup.buckets, '5h');
-      bucketWeekly = findBucket(preferredGroup.buckets, 'weekly');
+  if (qs) {
+    const groups = qs.groups;
+    if (Array.isArray(groups)) {
+      const preferredGroup =
+        groups.find((g) => /gemini/i.test(String(g?.displayName || ''))) ||
+        groups.find((g) => Array.isArray(g?.buckets) && g.buckets.length > 0) ||
+        null;
+      if (preferredGroup) {
+        bucket5h = findBucket(preferredGroup.buckets, '5h');
+        bucketWeekly = findBucket(preferredGroup.buckets, 'weekly');
+      }
+      if (!bucket5h || !bucketWeekly) {
+        for (const g of groups) {
+          if (!bucket5h) bucket5h = findBucket(g?.buckets, '5h');
+          if (!bucketWeekly) bucketWeekly = findBucket(g?.buckets, 'weekly');
+        }
+      }
+    } else if (groups && typeof groups === 'object') {
+      bucket5h = groups['5h'] || groups.fiveHour || null;
+      bucketWeekly = groups.weekly || null;
     }
-    if (!bucket5h || !bucketWeekly) {
-      for (const g of groups) {
-        if (!bucket5h) bucket5h = findBucket(g?.buckets, '5h');
-        if (!bucketWeekly) bucketWeekly = findBucket(g?.buckets, 'weekly');
+  } else {
+    const models = data?.payload?.models;
+    if (!models || typeof models !== 'object') return empty;
+    const refMs = updatedAtMs || nowMs;
+    const WINDOW_SPLIT_MS = 12 * 3600 * 1000;
+    let rank5h = -1;
+    let rankWeekly = -1;
+    for (const [modelId, meta] of Object.entries(models)) {
+      if (!meta || meta.disabled || !meta.quotaInfo) continue;
+      if (!/^gemini-/i.test(modelId) || /image|audio/i.test(modelId)) continue;
+      const frac = meta.quotaInfo.remainingFraction;
+      const resetMs = parseTimestampMs(meta.quotaInfo.resetTime);
+      if (typeof frac !== 'number' || !Number.isFinite(frac) || resetMs === null) continue;
+      const rank = /^gemini-4-/i.test(modelId) ? 3 : /^gemini-3/i.test(modelId) ? 2 : 1;
+      const spanMs = resetMs - refMs;
+      if (spanMs > WINDOW_SPLIT_MS) {
+        if (rank > rankWeekly) {
+          rankWeekly = rank;
+          bucketWeekly = { remainingFraction: frac, resetTime: resetMs };
+        }
+      } else {
+        if (rank > rank5h) {
+          rank5h = rank;
+          bucket5h = { remainingFraction: frac, resetTime: resetMs };
+        }
       }
     }
-  } else if (groups && typeof groups === 'object') {
-    bucket5h = groups['5h'] || groups.fiveHour || null;
-    bucketWeekly = groups.weekly || null;
+    if (!bucket5h && !bucketWeekly) return empty;
   }
 
   const reset5hAtMs = parseTimestampMs(bucket5h?.resetTime);
@@ -565,12 +636,18 @@ function extractEmailFromJwt(jwt) {
 
 const CRED_CACHE_TTL_MS = 5000;
 const _credCache = new Map();
+const _credInFlight = new Map();
+let _credCacheGen = 0;
 
 export function invalidateCredentialCache(targetName = null) {
+  _credCacheGen += 1;
   if (targetName) {
-    _credCache.delete(String(targetName));
+    const key = String(targetName);
+    _credCache.delete(key);
+    _credInFlight.delete(key);
   } else {
     _credCache.clear();
+    _credInFlight.clear();
   }
 }
 
@@ -592,8 +669,13 @@ export function readWindowsCredential(opts = {}) {
     if (cached && cached.expiresAt > nowMs) {
       return Promise.resolve(cached.value);
     }
+    const existingFlight = _credInFlight.get(targetName);
+    if (existingFlight) {
+      return existingFlight;
+    }
   }
 
+  const genAtStart = _credCacheGen;
   const escapedTarget = targetName.replace(/'/g, "''");
   const psScript = `
 $ErrorActionPreference = 'Stop'
@@ -644,9 +726,9 @@ public static class AgCredReader {
 [AgCredReader]::ReadTarget('${escapedTarget}')
 `;
   const encodedCmd = Buffer.from(psScript, 'utf16le').toString('base64');
-  return new Promise((resolve) => {
+  const promise = new Promise((resolve) => {
     execFile(
-      'powershell.exe',
+      resolvePowerShellExe(),
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCmd],
       { windowsHide: true, timeout: 10000, maxBuffer: 65536 },
       (err, stdout) => {
@@ -654,9 +736,9 @@ public static class AgCredReader {
           resolve(null);
           return;
         }
-        const trimmed = String(stdout).trim();
+        const trimmed = String(stdout).replace(/^\uFEFF/, '').trim();
         if (!trimmed) {
-          if (!opts.noCache) {
+          if (!opts.noCache && _credCacheGen === genAtStart) {
             _credCache.set(targetName, { value: null, expiresAt: Date.now() + CRED_CACHE_TTL_MS });
           }
           resolve(null);
@@ -664,7 +746,7 @@ public static class AgCredReader {
         }
         try {
           const parsed = JSON.parse(trimmed);
-          if (!opts.noCache) {
+          if (!opts.noCache && _credCacheGen === genAtStart) {
             _credCache.set(targetName, { value: parsed, expiresAt: Date.now() + CRED_CACHE_TTL_MS });
           }
           resolve(parsed);
@@ -674,6 +756,15 @@ public static class AgCredReader {
       }
     );
   });
+  if (!opts.noCache) {
+    _credInFlight.set(targetName, promise);
+    promise.finally(() => {
+      if (_credInFlight.get(targetName) === promise) {
+        _credInFlight.delete(targetName);
+      }
+    });
+  }
+  return promise;
 }
 
 function readSqliteSummaries(sqlitePath) {
@@ -682,7 +773,10 @@ function readSqliteSummaries(sqlitePath) {
   }
   const db = new DatabaseSync(sqlitePath, { readOnly: true });
   try {
-    const rows = db
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+    } catch {}
+    const rawRows = db
       .prepare(
         `SELECT source, position, account_id, email, created_at, last_used, plan_type
          FROM summaries
@@ -690,6 +784,7 @@ function readSqliteSummaries(sqlitePath) {
       )
       .all();
     let indexCurrentId = null;
+    let indexSource = null;
     try {
       const stRow = db
         .prepare('SELECT state FROM account_index_state WHERE singleton = 1')
@@ -699,8 +794,23 @@ function readSqliteSummaries(sqlitePath) {
         if (typeof parsedState?.current_id === 'string' && parsedState.current_id) {
           indexCurrentId = parsedState.current_id;
         }
+        if (typeof parsedState?.source === 'number' && Number.isInteger(parsedState.source)) {
+          indexSource = parsedState.source;
+        }
       }
     } catch {}
+    const filteredRows =
+      indexSource !== null && rawRows.some((r) => r.source === indexSource)
+        ? rawRows.filter((r) => r.source === indexSource)
+        : rawRows;
+    const seen = new Set();
+    const rows = [];
+    for (const r of filteredRows) {
+      const id = String(r?.account_id ?? '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      rows.push(r);
+    }
     return { rows, indexCurrentId };
   } finally {
     db.close();
@@ -749,7 +859,13 @@ export async function listAccounts(opts = {}) {
   const usageHistoryMap = readUsageMonitorHistory(paths.usageMonitorDataDir);
   const cliSnapshot = readCliStatusSnapshot(paths.usageMonitorDataDir);
 
-  let matchedActiveId = null;
+  let matchedByRefreshId = null;
+  let matchedByEmailId = null;
+  let matchedByCurrentFileId = null;
+  const currentAccountFile = readJsonObjectSafe(paths.currentAccountPath);
+  const currentFileEmailHash = currentAccountFile?.email
+    ? sha256Hex(normalizeEmailForHash(currentAccountFile.email))
+    : null;
   const lastSwitchedById = new Map();
   const intermediate = rows.map((row, idx) => {
     const id = String(row.account_id);
@@ -798,33 +914,38 @@ export async function listAccounts(opts = {}) {
     let tier = formatTier(row.plan_type);
     let lastUsed = Number.isFinite(Number(row.last_used)) ? Number(row.last_used) : null;
 
-    const accPath = path.join(paths.accountsDir, `${id}.json`);
-    if (fs.existsSync(accPath)) {
-      try {
-        const rawEnv = JSON.parse(fs.readFileSync(accPath, 'utf8'));
-        const dec = decryptAccountEnvelope(rawEnv, keyBuf);
-        if (typeof dec.disabled === 'boolean') disabled = dec.disabled;
-        const decTier = formatTier(dec?.quota?.subscription_tier || dec?.quota?.tier_id);
-        if (decTier) tier = decTier;
-        if (Number.isFinite(Number(dec.last_used)) && Number(dec.last_used) > 0) {
-          lastUsed = Number(dec.last_used);
-        }
-        if (Number.isFinite(Number(dec.last_switched_at)) && Number(dec.last_switched_at) > 0) {
-          lastSwitchedById.set(id, Number(dec.last_switched_at));
-        }
-        const accRt = dec?.token?.refresh_token;
-        if (!matchedActiveId && credRefreshHash && typeof accRt === 'string' && accRt.length > 0) {
-          if (sha256Hex(accRt) === credRefreshHash) {
-            matchedActiveId = id;
+    if (isSafeAccountId(id)) {
+      const accPath = path.join(paths.accountsDir, `${id}.json`);
+      if (fs.existsSync(accPath)) {
+        try {
+          const rawEnv = JSON.parse(fs.readFileSync(accPath, 'utf8'));
+          const dec = decryptAccountEnvelope(rawEnv, keyBuf);
+          if (typeof dec.disabled === 'boolean') disabled = dec.disabled;
+          const decTier = formatTier(dec?.quota?.subscription_tier || dec?.quota?.tier_id);
+          if (decTier) tier = decTier;
+          if (Number.isFinite(Number(dec.last_used)) && Number(dec.last_used) > 0) {
+            lastUsed = Number(dec.last_used);
           }
+          if (Number.isFinite(Number(dec.last_switched_at)) && Number(dec.last_switched_at) > 0) {
+            lastSwitchedById.set(id, Number(dec.last_switched_at));
+          }
+          const accRt = dec?.token?.refresh_token;
+          if (!matchedByRefreshId && credRefreshHash && typeof accRt === 'string' && accRt.length > 0) {
+            if (sha256Hex(accRt) === credRefreshHash) {
+              matchedByRefreshId = id;
+            }
+          }
+        } catch {
+          // Ignore decrypt error for individual item so UI stays resilient
         }
-      } catch {
-        // Ignore decrypt error for individual item so UI stays resilient
       }
     }
 
-    if (!matchedActiveId && credEmailHash && emailHash === credEmailHash) {
-      matchedActiveId = id;
+    if (!matchedByEmailId && credEmailHash && emailHash === credEmailHash) {
+      matchedByEmailId = id;
+    }
+    if (!matchedByCurrentFileId && currentFileEmailHash && emailHash === currentFileEmailHash) {
+      matchedByCurrentFileId = id;
     }
 
     return {
@@ -845,17 +966,27 @@ export async function listAccounts(opts = {}) {
     };
   });
 
-  const activeId = matchedActiveId || indexCurrentId || (intermediate[0]?.id ?? null);
+  const validIds = new Set(intermediate.map((a) => a.id));
+  const validIndexId = indexCurrentId && validIds.has(indexCurrentId) ? indexCurrentId : null;
+  const activeId =
+    matchedByRefreshId ||
+    matchedByEmailId ||
+    validIndexId ||
+    matchedByCurrentFileId ||
+    (intermediate[0]?.id ?? null);
   const activeLastSwitchedAt = activeId ? lastSwitchedById.get(activeId) || 0 : 0;
   const snapUpdatedMs = Number(cliSnapshot?.updatedAtMs) || 0;
+  const snapDataMs = Number(cliSnapshot?.quotas?.meta?.fetchedAtMs) || snapUpdatedMs;
   const snapActivePool = cliSnapshot?.quotas?.activePool || null;
-  const snapOfficialOk = cliSnapshot?.quotas?.meta?.hasOfficialData !== false;
+  const snapOfficialOk =
+    cliSnapshot?.quotas?.meta?.hasOfficialData !== false &&
+    cliSnapshot?.quotas?.meta?.isStale !== true;
   const snapIsFresh =
     Boolean(snapActivePool) &&
     snapOfficialOk &&
-    snapUpdatedMs > 0 &&
-    nowMs - snapUpdatedMs <= 30 * 60 * 1000 &&
-    snapUpdatedMs >= activeLastSwitchedAt * 1000;
+    snapDataMs > 0 &&
+    nowMs - snapDataMs <= 30 * 60 * 1000 &&
+    snapDataMs >= activeLastSwitchedAt * 1000;
 
   const accounts = intermediate.map((item) => {
     const isCurrent = Boolean(activeId && item.id === activeId);

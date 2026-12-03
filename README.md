@@ -66,7 +66,7 @@
 PowerShell'i açın ve eklentiyi doğrudan Antigravity'nin global eklenti dizinine klonlayın:
 
 ```powershell
-git clone https://github.com/xnnnc/antigravity-account-switcher.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-account-switcher"
+git clone https://github.com/hypsunk/antigravity-account-switcher.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-account-switcher"
 ```
 
 ### Yöntem 2: Manuel Kurulum (ZIP)
@@ -121,7 +121,7 @@ git -C "$env:USERPROFILE\.gemini\config\plugins\antigravity-account-switcher" pu
 
 ### Yöntem 2: ZIP ile Kurduysanız
 
-1. [Son sürümü / depoyu ZIP olarak indirin](https://github.com/xnnnc/antigravity-account-switcher/archive/refs/heads/main.zip).
+1. [Son sürümü / depoyu ZIP olarak indirin](https://github.com/hypsunk/antigravity-account-switcher/archive/refs/heads/main.zip).
 2. İçeriği mevcut `%USERPROFILE%\.gemini\config\plugins\antigravity-account-switcher` klasörünün üzerine çıkarın.
 
 ### Güncelleme Sonrası Yeniden Yükleme

@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,9 +7,11 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   atomicWriteFile,
   invalidateCredentialCache,
+  isSafeAccountId,
   readAccountRecord,
   redactSecrets,
   resolvePaths,
+  resolvePowerShellExe,
   writeAccountRecord,
 } from './cockpit-store.mjs';
 
@@ -31,10 +33,21 @@ function defaultSleep(ms) {
 
 function assertSafeId(accountId) {
   const id = String(accountId ?? '').trim();
-  if (!id || id.length > 128 || /[/\\]|\.\./.test(id)) {
+  if (!isSafeAccountId(id)) {
     throw new Error('Invalid accountId');
   }
   return id;
+}
+
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
 }
 
 /**
@@ -89,7 +102,7 @@ async function acquireFileLock(lockPath, opts = {}) {
           const probeBuf = Buffer.alloc(1);
           fs.readSync(probeFd, probeBuf, 0, 1, 0);
         } catch (probeErr) {
-          if (['EBUSY', 'EACCES', 'EAGAIN', 'UNKNOWN'].includes(probeErr?.code)) {
+          if (['EBUSY', 'EACCES', 'EPERM', 'EAGAIN', 'UNKNOWN'].includes(probeErr?.code)) {
             osLocked = true;
           }
         } finally {
@@ -103,11 +116,23 @@ async function acquireFileLock(lockPath, opts = {}) {
           // Idle 0-byte Cockpit Tools lock file; do not unlink it
           return () => {};
         }
-      } else if (Date.now() - st.mtimeMs > staleMs) {
-        try {
-          fs.unlinkSync(lockPath);
-          continue;
-        } catch {}
+      } else {
+        const ageMs = Date.now() - st.mtimeMs;
+        let canUnlink = ageMs > staleMs;
+        if (canUnlink && ageMs <= Math.max(staleMs * 4, 60000)) {
+          try {
+            const rawLock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+            if (rawLock?.pid && Number(rawLock.pid) !== process.pid && isPidAlive(rawLock.pid)) {
+              canUnlink = false;
+            }
+          } catch {}
+        }
+        if (canUnlink) {
+          try {
+            fs.unlinkSync(lockPath);
+            continue;
+          } catch {}
+        }
       }
     } catch (statErr) {
       if (statErr?.code === 'ENOENT') continue;
@@ -127,6 +152,7 @@ async function refreshOAuthToken(refreshToken, opts = {}) {
     throw new Error('fetch is unavailable for OAuth refresh');
   }
 
+  const fetchTimeoutMs = Number.isFinite(opts.fetchTimeoutMs) ? opts.fetchTimeoutMs : 15000;
   const doRequest = async () => {
     const body = new URLSearchParams({
       client_id: OAUTH_CLIENT_ID,
@@ -134,14 +160,18 @@ async function refreshOAuthToken(refreshToken, opts = {}) {
       refresh_token: refreshToken,
       grant_type: 'refresh_token',
     });
-    const res = await fetchFn(OAUTH_TOKEN_ENDPOINT, {
+    const fetchOpts = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'User-Agent': OAUTH_USER_AGENT,
       },
       body: body.toString(),
-    });
+    };
+    if (typeof AbortSignal?.timeout === 'function' && fetchTimeoutMs > 0) {
+      fetchOpts.signal = AbortSignal.timeout(fetchTimeoutMs);
+    }
+    const res = await fetchFn(OAUTH_TOKEN_ENDPOINT, fetchOpts);
     const text = await res.text();
     let parsed = null;
     try {
@@ -240,22 +270,32 @@ $bytes = [Convert]::FromBase64String($b64.Trim())
   const encodedCmd = Buffer.from(psScript, 'utf16le').toString('base64');
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve();
+    };
     const child = execFile(
-      'powershell.exe',
+      resolvePowerShellExe(),
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCmd],
       { windowsHide: true, timeout: 15000, maxBuffer: 65536 },
       (err, _stdout, stderr) => {
         if (err) {
-          reject(new Error(`CredWriteW failed: ${redactSecrets(stderr || err.message)}`));
+          finish(new Error(`CredWriteW failed: ${redactSecrets(stderr || err.message)}`));
           return;
         }
-        resolve();
+        finish(null);
       }
     );
-    try {
-      child.stdin.end(b64Payload + '\n', 'utf8');
-    } catch (writeErr) {
-      reject(writeErr);
+    if (child.stdin) {
+      child.stdin.on('error', () => {});
+      try {
+        child.stdin.end(b64Payload + '\n', 'utf8');
+      } catch (writeErr) {
+        finish(writeErr);
+      }
     }
   });
 }
@@ -289,7 +329,7 @@ $null = [AgCredDeleter]::CredDeleteW('${escapedTarget}', 1, 0)
   const encodedCmd = Buffer.from(psScript, 'utf16le').toString('base64');
   return new Promise((resolve, reject) => {
     execFile(
-      'powershell.exe',
+      resolvePowerShellExe(),
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCmd],
       { windowsHide: true, timeout: 10000, maxBuffer: 65536 },
       (err, _stdout, stderr) => {
@@ -367,22 +407,32 @@ $null = $reg.Run($null)
   const registerEncoded = Buffer.from(registerScript, 'utf16le').toString('base64');
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
     const child = execFile(
       psExe,
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', registerEncoded],
       { windowsHide: true, timeout: timeoutMs, maxBuffer: 65536 },
       (err, _stdout, stderr) => {
         if (err) {
-          reject(new Error(`Task Scheduler launch failed: ${redactSecrets(stderr || err.message)}`));
+          finish(new Error(`Task Scheduler launch failed: ${redactSecrets(stderr || err.message)}`));
           return;
         }
-        resolve(true);
+        finish(null, true);
       }
     );
-    try {
-      child.stdin.end(innerEncoded + '\n', 'utf8');
-    } catch (writeErr) {
-      reject(writeErr);
+    if (child.stdin) {
+      child.stdin.on('error', () => {});
+      try {
+        child.stdin.end(innerEncoded + '\n', 'utf8');
+      } catch (writeErr) {
+        finish(writeErr);
+      }
     }
   });
 }
@@ -424,9 +474,12 @@ export function buildRelaunchJScript(fallbackExe, taskName = 'AntigravityAccount
     '  var launchArgs = "";',
     '  var foundMain = false;',
     `  var wmi = GetObject("${jsWmi}");`,
-    '  var procs = wmi.ExecQuery("SELECT ProcessId, Name, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = \'Antigravity.exe\' OR Name LIKE \'language_server%\'");',
+    '  var procs = wmi.ExecQuery("SELECT ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = \'Antigravity.exe\' OR Name LIKE \'language_server%\'");',
     '  var en = new Enumerator(procs);',
     '  var toKill = [];',
+    '  var agCandidates = [];',
+    '  var agPidMap = {};',
+    '  var nonMainRe = /--type=|--import=|--ms-enable-electron-run-as-node|register_loader\\.js|sidecar|\\.(?:mjs|cjs)\\b|\\b(?:main|daemon|server|index)\\.js\\b/i;',
     '  for (; !en.atEnd(); en.moveNext()) {',
     '    var p = en.item();',
     '    var nm = String(p.Name || "");',
@@ -434,16 +487,28 @@ export function buildRelaunchJScript(fallbackExe, taskName = 'AntigravityAccount
     '    var ep = String(p.ExecutablePath || "");',
     '    if (/^antigravity\\.exe$/i.test(nm)) {',
     '      toKill.push(p);',
-    '      if (!foundMain && !/--type=|register_loader\\.js|\\bmain\\.mjs\\b/i.test(cmd)) {',
-    '        foundMain = true;',
-    '        if (ep && fso.FileExists(ep)) exePath = ep;',
-    '        var m = /^\\s*"([^"]+)"\\s*([\\s\\S]*)$/.exec(cmd);',
-    '        if (!m) m = /^\\s*(\\S+)\\s*([\\s\\S]*)$/.exec(cmd);',
-    '        if (m && m[2]) launchArgs = String(m[2]).replace(/^\\s+|\\s+$/g, "");',
+    '      agPidMap[String(p.ProcessId)] = true;',
+    '      if (!nonMainRe.test(cmd)) {',
+    '        agCandidates.push({ ppid: String(p.ParentProcessId || ""), ep: ep, cmd: cmd });',
     '      }',
     '    } else if (/antigravity/i.test(cmd) || /antigravity/i.test(ep)) {',
     '      toKill.push(p);',
     '    }',
+    '  }',
+    '  var mainCand = null;',
+    '  for (var c = 0; c < agCandidates.length; c += 1) {',
+    '    if (!agPidMap[agCandidates[c].ppid]) {',
+    '      mainCand = agCandidates[c];',
+    '      break;',
+    '    }',
+    '  }',
+    '  if (!mainCand && agCandidates.length > 0) mainCand = agCandidates[0];',
+    '  if (mainCand) {',
+    '    foundMain = true;',
+    '    if (mainCand.ep && fso.FileExists(mainCand.ep)) exePath = mainCand.ep;',
+    '    var m = /^\\s*"([^"]+)"\\s*([\\s\\S]*)$/.exec(mainCand.cmd);',
+    '    if (!m) m = /^\\s*(\\S+)\\s*([\\s\\S]*)$/.exec(mainCand.cmd);',
+    '    if (m && m[2]) launchArgs = String(m[2]).replace(/^\\s+|\\s+$/g, "");',
     '  }',
     '  var appData = "";',
     '  try { appData = sh.ExpandEnvironmentStrings("%APPDATA%"); } catch (e) {}',
@@ -468,7 +533,9 @@ export function buildRelaunchJScript(fallbackExe, taskName = 'AntigravityAccount
     '      var qep = String(qp.ExecutablePath || "");',
     '      if (/^antigravity\\.exe$/i.test(qnm) || /antigravity/i.test(qcmd) || /antigravity/i.test(qep)) {',
     '        alive += 1;',
-    '        break;',
+    '        if (waited >= 500 && waited % 500 === 0) {',
+    '          try { qp.Terminate(); } catch (e) {}',
+    '        }',
     '      }',
     '    }',
     '    if (alive === 0) break;',
@@ -530,7 +597,14 @@ export function launchOutOfJobWScript(jscriptSource, opts = {}) {
     'reg.Run(null);',
     '',
   ].join('\r\n');
-  fs.writeFileSync(regPath, regScript, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.writeFileSync(regPath, regScript, { encoding: 'utf8', mode: 0o600 });
+  } catch (err) {
+    try {
+      fs.unlinkSync(helperPath);
+    } catch {}
+    return Promise.reject(err);
+  }
 
   return new Promise((resolve, reject) => {
     execFile(
@@ -569,10 +643,20 @@ Start-Sleep -Milliseconds 150
 $exePath = '${escapedFallback}'
 $launchArgs = ''
 $wmiProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'Antigravity.exe'" -ErrorAction SilentlyContinue)
+$agPidSet = @{}
+foreach ($wp in $wmiProcs) { $agPidSet[[string]$wp.ProcessId] = $true }
+$nonMainPattern = '--type=|--import=|--ms-enable-electron-run-as-node|register_loader\\.js|sidecar|\\.(?:mjs|cjs)\\b|\\b(?:main|daemon|server|index)\\.js\\b'
+$candidates = @()
 foreach ($wp in $wmiProcs) {
   $cmd = [string]$wp.CommandLine
-  if ($cmd -match '--type=|register_loader\\.js|\\bmain\\.mjs\\b') { continue }
-  $ep = [string]$wp.ExecutablePath
+  if ($cmd -match $nonMainPattern) { continue }
+  $candidates += $wp
+}
+$selectedMain = $candidates | Where-Object { -not $agPidSet.ContainsKey([string]$_.ParentProcessId) } | Select-Object -First 1
+if (-not $selectedMain -and $candidates.Count -gt 0) { $selectedMain = $candidates[0] }
+if ($selectedMain) {
+  $cmd = [string]$selectedMain.CommandLine
+  $ep = [string]$selectedMain.ExecutablePath
   if ($ep -and (Test-Path -LiteralPath $ep)) {
     $exePath = $ep
   }
@@ -582,7 +666,6 @@ foreach ($wp in $wmiProcs) {
     $launchArgs = [string]$Matches[2]
   }
   $launchArgs = $launchArgs.Trim()
-  break
 }
 $procs = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
 if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) {
@@ -662,6 +745,9 @@ function updateSqliteCurrentAccount(sqlitePath, accountId, nowSec) {
   if (!fs.existsSync(sqlitePath)) return;
   const db = new DatabaseSync(sqlitePath);
   try {
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+    } catch {}
     db.exec('BEGIN IMMEDIATE');
     const stRow = db.prepare('SELECT state FROM account_index_state WHERE singleton = 1').get();
     let stateObj = { source: 0, version: 1, current_id: accountId };
@@ -749,8 +835,13 @@ export async function switchAccountNative(accountId, opts = {}) {
       auth_method: 'consumer',
       ...(token.id_token ? { id_token: token.id_token } : {}),
     };
-    const payloadJson = JSON.stringify(credPayload);
-    const payloadBytes = Buffer.byteLength(payloadJson, 'utf8');
+    let payloadJson = JSON.stringify(credPayload);
+    let payloadBytes = Buffer.byteLength(payloadJson, 'utf8');
+    if (payloadBytes > MAX_CREDENTIAL_BYTES && credPayload.id_token) {
+      delete credPayload.id_token;
+      payloadJson = JSON.stringify(credPayload);
+      payloadBytes = Buffer.byteLength(payloadJson, 'utf8');
+    }
     if (payloadBytes > MAX_CREDENTIAL_BYTES) {
       throw new Error(`AntigravityCredentialPayload exceeds ${MAX_CREDENTIAL_BYTES} bytes (${payloadBytes})`);
     }

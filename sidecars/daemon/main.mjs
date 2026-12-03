@@ -11,6 +11,7 @@ import {
   listAccounts,
   redactSecrets,
   resolvePaths,
+  resolvePowerShellExe,
   setConfig,
   setLabel,
 } from './cockpit-store.mjs';
@@ -169,29 +170,42 @@ export class CdpSession {
 
   static connect(wsUrl, timeoutMs = 3500) {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      let ws;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      let settled = false;
+      const finish = (err, session) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(session);
+      };
       const timer = setTimeout(() => {
         try {
           ws.close();
         } catch {}
-        reject(new Error('CDP connect timeout'));
+        finish(new Error('CDP connect timeout'));
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
 
       ws.addEventListener(
         'open',
-        () => {
-          clearTimeout(timer);
-          resolve(new CdpSession(ws));
-        },
+        () => finish(null, new CdpSession(ws)),
         { once: true }
       );
       ws.addEventListener(
         'error',
-        () => {
-          clearTimeout(timer);
-          reject(new Error('CDP connect failed'));
-        },
+        () => finish(new Error('CDP connect failed')),
+        { once: true }
+      );
+      ws.addEventListener(
+        'close',
+        () => finish(new Error('CDP connection closed before open')),
         { once: true }
       );
     });
@@ -251,8 +265,12 @@ export async function handleRpcRequest(parsed, opts = {}) {
         : {};
   const storeOpts = opts.storeOpts || {};
   switch (action) {
-    case 'list-accounts':
+    case 'list-accounts': {
+      const data = await listAccounts(storeOpts);
+      return { ok: true, ...data };
+    }
     case 'refresh-cache': {
+      invalidateCredentialCache();
       const data = await listAccounts(storeOpts);
       return { ok: true, ...data };
     }
@@ -291,13 +309,14 @@ export async function handleRpcRequest(parsed, opts = {}) {
         const data = await listAccounts({ ...storeOpts, skipCredRead: true });
         console.error(`[account-switcher] switch-account ok (restarted=${Boolean(res.relaunched)})`);
         return {
+          ...data,
           ...res,
+          activeId: res.activeId || data.activeId,
           switchedId: res.activeId,
           restarted: Boolean(res.relaunched),
           message: res.relaunched
             ? 'Hesap değiştirildi, Antigravity yeniden başlatılıyor...'
             : 'Hesap kimlik bilgileri güncellendi',
-          ...data,
         };
       } catch (err) {
         console.error(`[account-switcher] switch-account error: ${redactSecrets(err?.message || err)}`);
@@ -321,7 +340,7 @@ function defaultPidLockPath() {
   );
 }
 
-function isDaemonPidAlive(pid) {
+function isDaemonPidAlive(pid, startedAt = 0) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 0 || n === process.pid) return false;
   try {
@@ -332,14 +351,14 @@ function isDaemonPidAlive(pid) {
   if (process.platform === 'win32') {
     try {
       const out = execFileSync(
-        'powershell.exe',
+        resolvePowerShellExe(),
         [
           '-NoProfile',
           '-NonInteractive',
           '-Command',
           `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${n}" -ErrorAction SilentlyContinue; if ($p) { "$($p.Name)|$($p.CommandLine)" }`,
         ],
-        { windowsHide: true, timeout: 2500, encoding: 'utf8' }
+        { windowsHide: true, timeout: 5000, encoding: 'utf8' }
       ).trim().toLowerCase();
       if (!out) return false;
       return (
@@ -347,7 +366,7 @@ function isDaemonPidAlive(pid) {
         ((out.includes('node') || out.includes('antigravity')) && out.includes('main.mjs'))
       );
     } catch {
-      return false;
+      return Number.isFinite(Number(startedAt)) && Date.now() - Number(startedAt) < 15000;
     }
   }
   return true;
@@ -358,7 +377,7 @@ export function acquireSingleInstanceLock(pidFile = defaultPidLockPath()) {
   if (fs.existsSync(resolved)) {
     try {
       const raw = JSON.parse(fs.readFileSync(resolved, 'utf8'));
-      if (isDaemonPidAlive(raw?.pid)) {
+      if (isDaemonPidAlive(raw?.pid, raw?.startedAt)) {
         return null;
       }
     } catch {}
@@ -392,6 +411,7 @@ export class AccountSwitcherDaemon {
     this.running = false;
     this._pollTimer = null;
     this._syncInFlight = false;
+    this._tickInFlight = false;
     this._uiCache = { sig: '', hash: '', code: '' };
     this._inFlightRpcs = new Set();
     this._rpcWaiters = new Set();
@@ -424,8 +444,18 @@ export class AccountSwitcherDaemon {
       paths.sqlitePath,
       `${paths.sqlitePath}-wal`,
       paths.labelsFile,
+      paths.currentAccountPath,
       paths.cacheDir,
     ];
+    try {
+      const entries = fs
+        .readdirSync(paths.cacheDir)
+        .filter((name) => name.endsWith('.json'))
+        .sort();
+      for (const name of entries) {
+        files.push(path.join(paths.cacheDir, name));
+      }
+    } catch {}
     return files
       .map((f) => {
         try {
@@ -501,41 +531,62 @@ export class AccountSwitcherDaemon {
 
   async _injectIntoEntry(entry) {
     if (!entry || entry.session.closed) return;
-    const bundle = this._readUiClientBundle();
-    if (!bundle || !bundle.code) return;
-
-    if (entry.scriptHash !== bundle.hash) {
-      if (entry.scriptId) {
-        await entry.session
-          .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.scriptId }, 2500)
-          .catch(() => {});
-        entry.scriptId = null;
-      }
-      const added = await entry.session
-        .send('Page.addScriptToEvaluateOnNewDocument', { source: bundle.code }, 4000)
-        .catch(() => null);
-      if (added?.identifier) {
-        entry.scriptId = added.identifier;
-      }
-      entry.scriptHash = bundle.hash;
-      entry.injectedDocGen = -1;
+    if (entry._injectPromise) {
+      await entry._injectPromise;
+      return;
     }
+    const run = (async () => {
+      const bundle = this._readUiClientBundle();
+      if (!bundle || !bundle.code || entry.session.closed) return;
 
-    if (entry.injectedDocGen !== entry.docGen || entry.lastEvaluatedHash !== bundle.hash) {
-      const ctxId = this._findMainDefaultContextId(entry);
-      const isHost = await entry.session
-        .evaluate(
-          `Boolean(document.body && (document.body.classList.contains('theme-standalone') || document.body.classList.contains('monaco-workbench') || document.querySelector('[data-testid="sidebar-split"], div[role="navigation"][aria-label="Sidebar"], .monaco-workbench')))`,
-          false,
-          3000,
-          ctxId
-        )
-        .catch(() => false);
-      if (!isHost) return;
-      entry.rpcCompletedCount = 0;
-      await entry.session.evaluate(bundle.code, false, 5000, ctxId).catch(() => {});
-      entry.injectedDocGen = entry.docGen;
-      entry.lastEvaluatedHash = bundle.hash;
+      if (entry.scriptHash !== bundle.hash) {
+        if (entry.scriptId) {
+          await entry.session
+            .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.scriptId }, 2500)
+            .catch(() => {});
+          entry.scriptId = null;
+        }
+        const added = await entry.session
+          .send('Page.addScriptToEvaluateOnNewDocument', { source: bundle.code }, 4000)
+          .catch(() => null);
+        if (added?.identifier) {
+          entry.scriptId = added.identifier;
+        }
+        entry.scriptHash = bundle.hash;
+        entry.injectedDocGen = -1;
+      }
+
+      if (entry.injectedDocGen !== entry.docGen || entry.lastEvaluatedHash !== bundle.hash) {
+        const evalDocGen = entry.docGen;
+        const ctxId = this._findMainDefaultContextId(entry);
+        const isHost = await entry.session
+          .evaluate(
+            `Boolean(document.body && (document.body.classList.contains('theme-standalone') || document.body.classList.contains('monaco-workbench') || document.querySelector('[data-testid="sidebar-split"], div[role="navigation"][aria-label="Sidebar"], .monaco-workbench')))`,
+            false,
+            3000,
+            ctxId
+          )
+          .catch(() => false);
+        if (!isHost || entry.session.closed) return;
+        entry.rpcCompletedCount = 0;
+        let evalOk = false;
+        try {
+          await entry.session.evaluate(bundle.code, false, 5000, ctxId);
+          evalOk = true;
+        } catch {}
+        if (evalOk && entry.docGen === evalDocGen) {
+          entry.injectedDocGen = evalDocGen;
+          entry.lastEvaluatedHash = bundle.hash;
+        }
+      }
+    })();
+    entry._injectPromise = run;
+    try {
+      await run;
+    } finally {
+      if (entry._injectPromise === run) {
+        entry._injectPromise = null;
+      }
     }
   }
 
@@ -662,8 +713,12 @@ export class AccountSwitcherDaemon {
 
   async attachTarget(target) {
     const wsUrl = target.webSocketDebuggerUrl;
-    if (this.sessions.has(wsUrl)) {
-      return this.sessions.get(wsUrl);
+    const existing = this.sessions.get(wsUrl);
+    if (existing && !existing.session.closed) {
+      return existing;
+    }
+    if (existing) {
+      this.sessions.delete(wsUrl);
     }
 
     const session = await CdpSession.connect(wsUrl, 3500);
@@ -680,6 +735,7 @@ export class AccountSwitcherDaemon {
       scriptHash: '',
       lastEvaluatedHash: '',
       rpcCompletedCount: 0,
+      _injectPromise: null,
     };
     this.sessions.set(wsUrl, entry);
 
@@ -758,13 +814,22 @@ export class AccountSwitcherDaemon {
       const targets = await res.json().catch(() => []);
       if (!Array.isArray(targets)) return { attached: 0, port };
 
+      for (const [wsUrl, existing] of this.sessions.entries()) {
+        if (!existing || existing.session.closed) {
+          this.sessions.delete(wsUrl);
+        }
+      }
+
       const eligible = targets.filter(isEligibleTarget);
       let attached = 0;
       for (const target of eligible) {
         try {
+          const existed = this.sessions.has(target.webSocketDebuggerUrl);
           const entry = await this.attachTarget(target);
           if (entry) {
-            await this._injectIntoEntry(entry);
+            if (existed) {
+              await this._injectIntoEntry(entry);
+            }
             attached += 1;
           }
         } catch {}
@@ -783,20 +848,26 @@ export class AccountSwitcherDaemon {
     console.error(`[account-switcher] daemon started (poll=${this.pollMs}ms)`);
     await this.syncOnce();
     this._pollTimer = setInterval(() => {
-      if (!this.running) return;
+      if (!this.running || this._tickInFlight) return;
+      this._tickInFlight = true;
       void (async () => {
-        await this.syncOnce();
-        await this._pushUpdatesIfFilesChanged();
-        if (
-          !this._backendReloadTriggered &&
-          typeof this.opts.onBackendChanged === 'function' &&
-          this.running &&
-          this._inFlightRpcs.size === 0 &&
-          this._initialBackendSig &&
-          this._computeBackendFilesSignature() !== this._initialBackendSig
-        ) {
-          this._backendReloadTriggered = true;
-          this.opts.onBackendChanged();
+        try {
+          await this.syncOnce();
+          await this._pushUpdatesIfFilesChanged();
+          if (
+            !this._backendReloadTriggered &&
+            typeof this.opts.onBackendChanged === 'function' &&
+            this.running &&
+            this._inFlightRpcs.size === 0 &&
+            this._initialBackendSig &&
+            this._computeBackendFilesSignature() !== this._initialBackendSig
+          ) {
+            this._backendReloadTriggered = true;
+            this.opts.onBackendChanged();
+          }
+        } catch {
+        } finally {
+          this._tickInFlight = false;
         }
       })();
     }, this.pollMs);
@@ -864,8 +935,20 @@ async function cliMain() {
   await daemon.start();
 }
 
-const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isEntrypoint) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    const a = fs.realpathSync(fileURLToPath(import.meta.url));
+    const b = fs.realpathSync(path.resolve(process.argv[1]));
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  } catch {
+    const a = import.meta.url;
+    const b = pathToFileURL(path.resolve(process.argv[1])).href;
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  }
+}
+
+if (isMainModule()) {
   cliMain().catch((err) => {
     console.error(redactSecrets(err?.message || err));
     process.exit(1);
