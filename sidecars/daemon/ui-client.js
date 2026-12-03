@@ -2738,14 +2738,14 @@
           handleSwitchAccount(acc);
         });
         main.addEventListener('keydown', (e) => {
-          if (state.editingAccountId === acc.id) return;
-          if (canReorder && e.altKey && e.key === 'ArrowUp') {
+          if (e.defaultPrevented || state.editingAccountId === acc.id) return;
+          if (canReorder && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowUp') {
             e.preventDefault();
             e.stopPropagation();
             void moveAccountByDelta(acc.id, -1, { kind: 'main', accountId: acc.id });
             return;
           }
-          if (canReorder && e.altKey && e.key === 'ArrowDown') {
+          if (canReorder && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowDown') {
             e.preventDefault();
             e.stopPropagation();
             void moveAccountByDelta(acc.id, 1, { kind: 'main', accountId: acc.id });
@@ -2880,6 +2880,46 @@
         e.preventDefault();
         closePopover();
       }
+      return;
+    }
+
+    if (
+      state.popoverOpen &&
+      !state.editingAccountId &&
+      !state.isSwitching &&
+      state.accounts.length > 1 &&
+      popoverEl &&
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+    ) {
+      const targetNode =
+        e.target && e.target.nodeType === 1 && popoverEl.contains(e.target)
+          ? e.target
+          : document.activeElement &&
+              document.activeElement.nodeType === 1 &&
+              popoverEl.contains(document.activeElement)
+            ? document.activeElement
+            : null;
+      if (!targetNode) return;
+      const row = targetNode.closest ? targetNode.closest('.ag-as-row') : null;
+      const accountId = row ? row.getAttribute('data-account-id') : null;
+      if (!accountId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') {
+        e.stopImmediatePropagation();
+      }
+      const focusKind = targetNode.closest('.ag-as-drag-handle')
+        ? 'handle'
+        : targetNode.closest('.ag-as-row-main')
+          ? 'main'
+          : targetNode.closest('.ag-as-edit-btn')
+            ? 'edit'
+            : 'main';
+      const delta = e.key === 'ArrowUp' ? -1 : 1;
+      void moveAccountByDelta(accountId, delta, { kind: focusKind, accountId });
     }
   }
 
