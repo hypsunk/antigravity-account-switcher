@@ -9,6 +9,7 @@
   const OWNED_ATTR = 'data-ag-owned';
   const FOOTER_ATTR = 'data-ag-as-footer';
   const COLLAPSED_ATTR = 'data-ag-as-collapsed';
+  const COMPACT_ATTR = 'data-ag-as-compact';
   const SETTINGS_ATTR = 'data-ag-as-settings';
 
   // Clean up previous instance cleanly for hot-reload idempotency
@@ -294,6 +295,7 @@
   let triggerBtn = null;
   let labelSlot = null;
   let labelTextEl = null;
+  let tierBadgeEl = null;
   let quotaSlot = null;
   let sep2 = null;
   let fallbackWrap = null;
@@ -658,7 +660,7 @@
     const nowMs = Date.now();
     const act = getActiveAccount();
     const effAct = getEffectiveQuota(act, nowMs);
-    const fSig = `${act?.id || ''}|${effAct.quota5h ?? ''}|${effAct.quotaWeekly ?? ''}|${effAct.reset5h || ''}|${effAct.resetWeekly || ''}`;
+    const fSig = `${act?.id || ''}|${act?.tier || ''}|${effAct.quota5h ?? ''}|${effAct.quotaWeekly ?? ''}|${effAct.reset5h || ''}|${effAct.resetWeekly || ''}`;
     let pSig = '';
     if (state.popoverOpen && state.accounts.length) {
       pSig = state.accounts
@@ -724,6 +726,7 @@
       align-items: center !important;
       gap: 4px !important;
       min-height: 31px;
+      min-width: 0 !important;
       background: transparent !important;
       background-color: transparent !important;
       border: 0 !important;
@@ -781,13 +784,14 @@
       min-width: 0;
       padding: 0 7px;
       justify-content: space-between;
-      gap: 8px;
+      gap: 6px;
       text-align: left;
     }
 
     [${FOOTER_ATTR}="1"] .ag-as-seg-label {
       display: inline-flex;
       align-items: center;
+      gap: 5px;
       flex: 1 1 auto;
       min-width: 0;
       padding: 0;
@@ -804,6 +808,29 @@
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+
+    [${FOOTER_ATTR}="1"] .ag-as-footer-tier {
+      font-size: 9px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      padding: 1px 4px;
+      border-radius: var(--ag-cs-r-sm, 4px);
+      background: var(--_sv, var(--sidebar-muted, rgba(128, 128, 140, 0.14)));
+      color: var(--muted-foreground, #8E91A1);
+      flex-shrink: 0;
+      line-height: 1.25;
+      white-space: nowrap;
+      transition: color 120ms ease, background-color 120ms ease;
+    }
+
+    [${FOOTER_ATTR}="1"] .ag-as-footer-tier[hidden] {
+      display: none !important;
+    }
+
+    [${FOOTER_ATTR}="1"] .ag-as-seg-trigger:hover .ag-as-footer-tier,
+    [${FOOTER_ATTR}="1"] .ag-as-seg-trigger[aria-expanded="true"] .ag-as-footer-tier {
+      color: var(--secondary-foreground, #C4C4CE);
     }
 
     [${FOOTER_ATTR}="1"] .ag-as-seg-quota {
@@ -857,10 +884,15 @@
     }
 
     [${FOOTER_ATTR}="1"] [${SETTINGS_ATTR}="1"] {
+      /* Reset Antigravity sidebar-button inline-size containment so width:auto sizes to content */
+      container-type: normal !important;
+      container-name: none !important;
+      contain: none !important;
       flex: 0 0 auto !important;
       flex-grow: 0 !important;
       width: auto !important;
-      min-width: 0 !important;
+      min-width: 28px !important;
+      max-width: none !important;
       height: 28px !important;
       min-height: 28px !important;
       padding: 0 6px !important;
@@ -874,6 +906,27 @@
       font-weight: 450 !important;
       color: var(--secondary-foreground, #C4C4CE) !important;
       justify-content: center !important;
+      overflow: visible !important;
+    }
+
+    [${FOOTER_ATTR}="1"] [${SETTINGS_ATTR}="1"] > span:not(:first-child) {
+      flex-shrink: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    [${FOOTER_ATTR}="1"] [${SETTINGS_ATTR}="1"] .agy-sidebar-shortcut-hint {
+      display: none !important;
+    }
+
+    [${FOOTER_ATTR}="1"][${COMPACT_ATTR}="1"] [${SETTINGS_ATTR}="1"] {
+      width: 28px !important;
+      min-width: 28px !important;
+      padding: 0 !important;
+      gap: 0 !important;
+    }
+
+    [${FOOTER_ATTR}="1"][${COMPACT_ATTR}="1"] [${SETTINGS_ATTR}="1"] > span:not(:first-child) {
+      display: none !important;
     }
 
     [${FOOTER_ATTR}="1"] [${SETTINGS_ATTR}="1"]:hover {
@@ -1649,8 +1702,18 @@
     const collapsed = isSidebarCollapsed();
     if (collapsed) {
       footerContainer.setAttribute(COLLAPSED_ATTR, '1');
+      footerContainer.removeAttribute(COMPACT_ATTR);
     } else {
       footerContainer.removeAttribute(COLLAPSED_ATTR);
+      const sidebar = findSidebarRoot();
+      const sbW = sidebar ? sidebar.getBoundingClientRect().width : 0;
+      const ftW = footerContainer.getBoundingClientRect().width || 0;
+      const effW = sbW > 0 ? sbW : ftW;
+      if (effW > 72 && effW < 296) {
+        footerContainer.setAttribute(COMPACT_ATTR, '1');
+      } else {
+        footerContainer.removeAttribute(COMPACT_ATTR);
+      }
     }
     if (state.popoverOpen) positionPopover();
   }
@@ -1674,6 +1737,7 @@
     if (footerContainer) {
       footerContainer.removeAttribute(FOOTER_ATTR);
       footerContainer.removeAttribute(COLLAPSED_ATTR);
+      footerContainer.removeAttribute(COMPACT_ATTR);
     }
     if (settingsBtn) {
       settingsBtn.removeAttribute(SETTINGS_ATTR);
@@ -1683,6 +1747,7 @@
     triggerBtn = null;
     labelSlot = null;
     labelTextEl = null;
+    tierBadgeEl = null;
     quotaSlot = null;
     sep2 = null;
     fallbackWrap = null;
@@ -1694,6 +1759,7 @@
     if (!triggerBtn || !labelSlot || !quotaSlot || !labelTextEl) return;
     const active = getActiveAccount();
     const label = getDisplayLabel(active);
+    const tierText = formatTier(active?.tier);
     const eff = getEffectiveQuota(active);
     const q5hRaw = eff.quota5h;
     const qWeekRaw = eff.quotaWeekly;
@@ -1701,11 +1767,23 @@
     const qWeek = formatQuotaPct(qWeekRaw);
 
     labelTextEl.textContent = label;
+    if (tierBadgeEl) {
+      if (tierText) {
+        tierBadgeEl.textContent = tierText;
+        tierBadgeEl.hidden = false;
+        tierBadgeEl.setAttribute('data-tier', tierText);
+      } else {
+        tierBadgeEl.textContent = '';
+        tierBadgeEl.hidden = true;
+        tierBadgeEl.removeAttribute('data-tier');
+      }
+    }
     quotaSlot.textContent = '';
     appendQuotaPairNodes(quotaSlot, q5hRaw, qWeekRaw);
 
-    triggerBtn.setAttribute('title', `${label} · 5h ${q5h} · 7d ${qWeek}`);
-    triggerBtn.setAttribute('aria-label', `Aktif hesap: ${label} · 5h ${q5h}, 7d ${qWeek}`);
+    const labelWithTier = tierText ? `${label} (${tierText})` : label;
+    triggerBtn.setAttribute('title', `${labelWithTier} · 5h ${q5h} · 7d ${qWeek}`);
+    triggerBtn.setAttribute('aria-label', `Aktif hesap: ${labelWithTier} · 5h ${q5h}, 7d ${qWeek}`);
     triggerBtn.setAttribute('aria-expanded', state.popoverOpen ? 'true' : 'false');
   }
 
@@ -1726,6 +1804,10 @@
       triggerBtn.isConnected &&
       labelSlot &&
       labelSlot.isConnected &&
+      labelTextEl &&
+      labelTextEl.isConnected &&
+      tierBadgeEl &&
+      tierBadgeEl.isConnected &&
       quotaSlot &&
       quotaSlot.isConnected &&
       targetSettings.isConnected;
@@ -1751,7 +1833,10 @@
     });
     labelSlot = createEl('span', 'ag-as-seg-label');
     labelTextEl = createEl('span', 'ag-as-label-text');
+    tierBadgeEl = createEl('span', 'ag-as-tier-badge ag-as-footer-tier');
+    tierBadgeEl.hidden = true;
     labelSlot.appendChild(labelTextEl);
+    labelSlot.appendChild(tierBadgeEl);
     quotaSlot = createEl('span', 'ag-as-seg-quota');
 
     triggerBtn.appendChild(labelSlot);

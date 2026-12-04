@@ -575,6 +575,8 @@ async function main() {
       assert.ok(uiSrc.includes('box-shadow: none !important'), 'Missing box-shadow: none !important on .ag-as-row-main');
       assert.ok(uiSrc.includes('prevScrollTop') && uiSrc.includes('listEl.scrollTop = prevScrollTop'), 'Missing popover list scrollTop preservation across re-renders');
       assert.ok(uiSrc.includes('ag-as-q-tag') && uiSrc.includes("'5h'") && uiSrc.includes("'7d'"), 'Missing tiny 5h/7d tags');
+      assert.ok(uiSrc.includes('ag-as-footer-tier'), 'Missing footer tier badge (.ag-as-footer-tier)');
+      assert.ok(uiSrc.includes('container-type: normal !important'), 'Missing container-type: normal !important on settings button');
       assert.ok(uiSrc.includes('state.isSwitching = false'), 'Missing state.isSwitching = false reset');
       assert.ok(uiSrc.includes('__agAccountSwitcherOnUpdate'), 'Missing live push handler');
       assert.ok(uiSrc.includes('__agPulseExternalBridge'), 'Missing GravityPrism __agPulseExternalBridge tap');
@@ -732,11 +734,20 @@ async function main() {
             const footer = document.querySelector('[data-ag-as-footer="1"]');
             const triggerBtn = footer ? footer.querySelector('button.ag-as-seg-trigger') : null;
             const labelEl = triggerBtn ? triggerBtn.querySelector('.ag-as-seg-label') : null;
+            const labelTextNode = labelEl ? labelEl.querySelector('.ag-as-label-text') : null;
+            const footerTierEl = labelEl ? labelEl.querySelector('.ag-as-footer-tier') : null;
             const quotaEl = triggerBtn ? triggerBtn.querySelector('.ag-as-seg-quota') : null;
             const settings = document.querySelector('[data-ag-as-settings="1"]');
-            if (!footer || !triggerBtn || !labelEl || !quotaEl || !settings) {
+            if (!footer || !triggerBtn || !labelEl || !labelTextNode || !footerTierEl || !quotaEl || !settings) {
               return { isHost: true, mounted: false };
             }
+            const settingsCs = getComputedStyle(settings);
+            const settingsRect = settings.getBoundingClientRect();
+            const settingsSvg = settings.querySelector('svg');
+            const settingsSvgRect = settingsSvg ? settingsSvg.getBoundingClientRect() : null;
+            const footerRect = footer.getBoundingClientRect();
+            const footerCompact = footer.getAttribute('data-ag-as-compact') === '1';
+            const footerCollapsed = footer.getAttribute('data-ag-as-collapsed') === '1';
             const sepCount = footer.querySelectorAll('.ag-as-sep').length;
             const footerBg = getComputedStyle(footer).backgroundColor;
             const triggerBg = getComputedStyle(triggerBtn).backgroundColor;
@@ -794,7 +805,18 @@ async function main() {
               isHost: true,
               mounted: true,
               apiState: api.getState(),
-              labelText: labelEl.textContent.trim(),
+              labelText: labelTextNode.textContent.trim(),
+              footerTierText: footerTierEl.hidden ? '' : footerTierEl.textContent.trim(),
+              footerTierVisible: !footerTierEl.hidden && footerTierEl.getBoundingClientRect().width > 0,
+              settingsContainerType: settingsCs.containerType,
+              settingsWidth: Math.round(settingsRect.width * 10) / 10,
+              settingsIconClipped: Boolean(
+                settingsSvgRect &&
+                (settingsSvgRect.left < settingsRect.left - 0.5 || settingsSvgRect.right > settingsRect.right + 0.5)
+              ),
+              footerWidth: Math.round(footerRect.width * 10) / 10,
+              footerCompact,
+              footerCollapsed,
               quotaText: quotaEl.textContent.trim(),
               sepCount,
               tags,
@@ -880,6 +902,20 @@ async function main() {
           assert.equal(domCheck.mounted, true, 'Footer not mounted in host');
           assert.ok(domCheck.apiState.accountCount > 0, 'accountCount is 0');
           assert.equal(domCheck.labelText.includes('@'), false, 'Label contains @');
+          assert.equal(domCheck.settingsContainerType, 'normal', `Settings container-type not reset: ${domCheck.settingsContainerType}`);
+          assert.ok(domCheck.settingsWidth >= 27.5, `Settings button collapsed (${domCheck.settingsWidth}px)`);
+          assert.equal(domCheck.settingsIconClipped, false, 'Settings gear SVG is clipped horizontally');
+          if (!domCheck.footerCollapsed && !domCheck.footerCompact && domCheck.footerWidth >= 296) {
+            assert.ok(domCheck.settingsWidth >= 60, `Expected full Settings button (>=60px) at width ${domCheck.footerWidth}px, got ${domCheck.settingsWidth}px`);
+          }
+          const expectedActiveTier = (await listAccounts({
+            labelsFile: path.join(tmpRoot, 'tier-check-labels.json'),
+            configFile: path.join(tmpRoot, 'tier-check-config.json'),
+          })).accounts.find((a) => a.isCurrent)?.tier || '';
+          if (expectedActiveTier) {
+            assert.equal(domCheck.footerTierVisible, true, 'Footer tier badge not visible for active account');
+            assert.equal(domCheck.footerTierText, expectedActiveTier, `Footer tier mismatch: got "${domCheck.footerTierText}", expected "${expectedActiveTier}"`);
+          }
           assert.deepEqual(domCheck.tags, ['5h', '7d'], `Expected ['5h','7d'] tags, got ${JSON.stringify(domCheck.tags)}`);
           assert.equal(domCheck.vals.length, 2, `Expected 2 quota values, got ${JSON.stringify(domCheck.vals)}`);
           const dom5h = parseInt(domCheck.vals[0], 10);
@@ -940,7 +976,7 @@ async function main() {
           const sidecarStatus = sidecarPidInfo.running
             ? `pid=${sidecarPidInfo.pid}${sidecarPidInfo.isPrePhase3 ? ' (pre-Phase3 in-memory; plugin reload needed)' : ' (current)'}`
             : 'not running';
-          summaryNote = `Option #6 table mounted "${domCheck.labelText}" | 5h ${dom5h}% · 7d ${dom7d}% (snap=${snapAfter.p5h}%/${snapAfter.p7d}%), checkSlots=0, truncatedResets=0, minEditClearance=${minClearance}px, sidecar=${sidecarStatus}`;
+          summaryNote = `Option #6 table mounted "${domCheck.labelText}" [${domCheck.footerTierText || '—'}] | 5h ${dom5h}% · 7d ${dom7d}% (snap=${snapAfter.p5h}%/${snapAfter.p7d}%), settingsW=${domCheck.settingsWidth}px, checkSlots=0, truncatedResets=0, minEditClearance=${minClearance}px, sidecar=${sidecarStatus}`;
         } finally {
           session.close();
         }
