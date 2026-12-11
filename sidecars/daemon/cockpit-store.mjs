@@ -72,6 +72,9 @@ export function resolvePaths(opts = {}) {
     orderFile: opts.orderFile
       ? path.resolve(opts.orderFile)
       : path.join(configDir, 'antigravity-account-switcher-order.json'),
+    hiddenFile: opts.hiddenFile
+      ? path.resolve(opts.hiddenFile)
+      : path.join(configDir, 'antigravity-account-switcher-hidden.json'),
     configFile: opts.configFile
       ? path.resolve(opts.configFile)
       : path.join(configDir, 'antigravity-account-switcher-config.json'),
@@ -461,6 +464,100 @@ export function setAccountOrder(accountIds, opts = {}) {
 
   atomicWriteFile(paths.orderFile, JSON.stringify({ order: normalized }, null, 2) + '\n', { mode: 0o600 });
   return { order: normalized };
+}
+
+const MAX_HIDDEN_IDS = 256;
+
+export function getHiddenAccounts(opts = {}) {
+  const { hiddenFile } = resolvePaths(opts);
+  try {
+    if (!fs.existsSync(hiddenFile)) return [];
+    const parsed = JSON.parse(fs.readFileSync(hiddenFile, 'utf8'));
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray(parsed.hidden)
+        ? parsed.hidden
+        : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+      if (typeof item !== 'string') continue;
+      const id = item.trim();
+      if (!isSafeAccountId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= MAX_HIDDEN_IDS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function setHiddenAccounts(accountIds, opts = {}) {
+  if (!Array.isArray(accountIds)) {
+    throw new Error('accountIds must be an array');
+  }
+  if (accountIds.length > MAX_HIDDEN_IDS) {
+    throw new Error(`Too many hidden accountIds (max ${MAX_HIDDEN_IDS})`);
+  }
+  const deduped = [];
+  const seen = new Set();
+  for (const raw of accountIds) {
+    if (typeof raw !== 'string') {
+      throw new Error('Invalid accountId in hidden accountIds');
+    }
+    const safeId = assertSafeAccountId(raw);
+    if (!seen.has(safeId)) {
+      seen.add(safeId);
+      deduped.push(safeId);
+    }
+  }
+  const { hiddenFile } = resolvePaths(opts);
+  atomicWriteFile(hiddenFile, JSON.stringify({ hidden: deduped }, null, 2) + '\n', { mode: 0o600 });
+  return { hiddenIds: deduped };
+}
+
+export function setAccountHidden(accountId, hidden, opts = {}) {
+  const safeId = assertSafeAccountId(accountId);
+  if (typeof hidden !== 'boolean') {
+    throw new Error('hidden must be a boolean');
+  }
+  const current = getHiddenAccounts(opts);
+  const next = current.filter((id) => id !== safeId);
+  if (hidden) {
+    if (next.length >= MAX_HIDDEN_IDS) {
+      throw new Error(`Too many hidden accounts (max ${MAX_HIDDEN_IDS})`);
+    }
+    next.push(safeId);
+  }
+  const { hiddenFile } = resolvePaths(opts);
+  atomicWriteFile(hiddenFile, JSON.stringify({ hidden: next }, null, 2) + '\n', { mode: 0o600 });
+  return { accountId: safeId, hidden, hiddenIds: next };
+}
+
+function quotaSortRank(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : -1;
+}
+
+export function compareAccountsByQuota(a, b) {
+  const disA = a?.disabled ? 1 : 0;
+  const disB = b?.disabled ? 1 : 0;
+  if (disA !== disB) return disA - disB;
+  const q5A = quotaSortRank(a?.quota5h);
+  const q5B = quotaSortRank(b?.quota5h);
+  if (q5A !== q5B) return q5B - q5A;
+  const qWA = quotaSortRank(a?.quotaWeekly);
+  const qWB = quotaSortRank(b?.quotaWeekly);
+  if (qWA !== qWB) return qWB - qWA;
+  return 0;
+}
+
+export function sortAccountsByDefaultQuota(items) {
+  if (!Array.isArray(items) || items.length <= 1) {
+    return Array.isArray(items) ? [...items] : [];
+  }
+  return [...items].sort(compareAccountsByQuota);
 }
 
 export function parseTimestampMs(value) {
@@ -951,6 +1048,7 @@ export async function listAccounts(opts = {}) {
   const paths = resolvePaths(opts);
   const labels = getLabels(opts);
   const savedOrder = getAccountOrder(opts);
+  const hiddenSet = new Set(getHiddenAccounts(opts));
   const config = getConfig(opts);
   const { rows, indexCurrentId } = readSqliteSummaries(paths.sqlitePath);
 
@@ -1083,6 +1181,7 @@ export async function listAccounts(opts = {}) {
       defaultLabel,
       hasCustomLabel: Boolean(customLabel),
       isCurrent: false,
+      hidden: hiddenSet.has(id),
       disabled,
       tier,
       quota5h: resolvedQuota.quota5h,
@@ -1172,11 +1271,15 @@ export async function listAccounts(opts = {}) {
     };
   });
 
-  const orderedAccounts = applyAccountOrder(accounts, savedOrder);
+  const defaultSorted = sortAccountsByDefaultQuota(accounts);
+  const hasCustomOrder = savedOrder.some((id) => validIds.has(id));
+  const orderedAccounts = hasCustomOrder ? applyAccountOrder(defaultSorted, savedOrder) : defaultSorted;
 
   return {
     accounts: orderedAccounts,
     activeId,
+    hasCustomOrder,
+    hiddenIds: orderedAccounts.filter((a) => a.hidden).map((a) => a.id),
     config,
   };
 }

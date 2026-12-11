@@ -9,7 +9,7 @@
 [**Türkçe**](./README.md) · [**English**](./README.en.md)
 
 <p>
-  <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Version-1.1.0-0f172a?style=flat-square" alt="Version 1.1.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-1e293b?style=flat-square" alt="Platform Windows" />
   <img src="https://img.shields.io/badge/Node.js-v22%2B%20(Zero%20Deps)-2563eb?style=flat-square" alt="Zero Dependencies" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3186ff?style=flat-square" alt="License: MIT" /></a>
@@ -29,6 +29,8 @@
 
 - **%100 Kutusuz (Boxless) Mikro Alt Şerit:** Sol kenar çubuğunun en altında, Antigravity'nin kendi `Settings` butonuyla aynı `31px` düz zeminde `[Hesap Etiketi] | [5h % · 7d %] | [⚙ Settings]` düzeninde bütünleşir; çerçeve, kart kutusu veya dikkat dağıtıcı yeşil durum noktaları içermez.
 - **Hizalı Mikro Tablo (`Hesap | 5h | 7d`):** Açılır listede her hesabın `5h` ve `7d` kalan kota yüzdeleri ile sıfırlanma geri sayımları (`3h 39m`, `6d 21h`) kesilmeden, sütun hizasında görüntülenir.
+- **Akıllı Varsayılan Sıralama (`5h ↓ → 7d ↓`) ve Manuel Sıralama:** Hesaplar varsayılan olarak önce `5h` kotası en dolu (`%100`) olanlar en üstte olacak şekilde sıralanır; `5h` değerleri eşitse `7d` (haftalık) kotası daha yüksek olan hesap öne geçer. Sürükle-bırak veya ok tuşlarıyla özel sıra oluşturabilir, üstteki `Oto` butonuyla tek tıkla varsayılan kota sıralamasına dönebilirsiniz.
+- **Hesap Gizleme ve Geri Gösterme:** Her hesap satırındaki göz simgesiyle kullanmadığınız hesapları ana listeden gizleyebilir, üst çubuktaki gizli sayaç butonundan gizli hesapları açıp dilediğiniz zaman tekrar görünür yapabilirsiniz.
 - **E-posta Gizliliği & Özel Etiketler (`✎`):** Arayüzde tam e-posta adresleri hiçbir zaman gösterilmez. Varsayılan olarak e-postanın `@` öncesi ön eki kullanılır; herhangi bir hesabın yanındaki `✎` simgesine tıklayıp satır içi özel etiket (`Work Pro`, `Studio` vb.) tanımlayabilirsiniz (`Enter` kaydeder, `Escape` iptal eder, boş bırakmak varsayılana döndürür).
 - **Cockpit Tools Kapalıyken Tamamen Native Geçiş:** Hesapları `%USERPROFILE%\.cockpit_tools` altındaki `antigravity_accounts.sqlite` ve `AES-256-GCM` şifreli `accounts/*.json` dosyalarından okur. Geçiş sırasında Cockpit Tools'un açık olmasına gerek duymadan `jlcodes99/cockpit-tools` ile birebir aynı mantığı çalıştırır.
 - **Sıfır Disk Yazmalı Canlı Bellek Senkronizasyonu:** [Obsidian Prism](https://github.com/RMvdesi/obsidian-prism) (GravityPrism) yüklüyse aktif hesabın `5h` ve `7d` kota verilerini diske dosya yazmadan veya diskten periyodik snapshot okumadan doğrudan bellek içi (`__agPulseExternalBridge` & `#five-balance` / `#week-balance` Shadow DOM) akışından anlık olarak aynalar.
@@ -111,7 +113,7 @@ git clone https://github.com/hypsunk/antigravity-account-switcher.git "$env:USER
 ## Güncelleme
 
 > [!NOTE]
-> Kullanıcı tanımlı özel hesap etiketleri (`%USERPROFILE%\.gemini\config\antigravity-account-switcher-labels.json`) eklenti klasörü **dışında** saklandığı için güncelleme sırasında korunur.
+> Kullanıcı tanımlı özel etiketler (`antigravity-account-switcher-labels.json`), özel sıralama (`antigravity-account-switcher-order.json`) ve gizlenen hesaplar (`antigravity-account-switcher-hidden.json`) `%USERPROFILE%\.gemini\config\` altında, eklenti klasörü **dışında** saklandığı için güncelleme sırasında korunur.
 
 ### Yöntem 1: Git ile Kurduysanız (Önerilen)
 

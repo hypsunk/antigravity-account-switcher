@@ -12,6 +12,7 @@ import {
   redactSecrets,
   resolvePaths,
   resolvePowerShellExe,
+  setAccountHidden,
   setAccountOrder,
   setConfig,
   setLabel,
@@ -310,6 +311,17 @@ export async function handleRpcRequest(parsed, opts = {}) {
         return { ok: false, error: redactSecrets(err?.message || 'Invalid account order') };
       }
     }
+    case 'set-hidden': {
+      const accountId = payload.accountId ?? parsed?.accountId;
+      const hidden = payload.hidden !== undefined ? payload.hidden : parsed?.hidden;
+      try {
+        const res = setAccountHidden(accountId, hidden, storeOpts);
+        const data = await listAccounts(storeOpts);
+        return { ok: true, updatedId: res.accountId, hidden: res.hidden, ...data };
+      } catch (err) {
+        return { ok: false, error: redactSecrets(err?.message || 'Invalid hidden state') };
+      }
+    }
     case 'get-config': {
       return { ok: true, config: getConfig(storeOpts) };
     }
@@ -475,6 +487,7 @@ export class AccountSwitcherDaemon {
       `${paths.sqlitePath}-wal`,
       paths.labelsFile,
       paths.orderFile,
+      paths.hiddenFile,
       paths.currentAccountPath,
       paths.cacheDir,
     ];
@@ -670,7 +683,7 @@ export class AccountSwitcherDaemon {
       }
       entry.rpcCompletedCount = (entry.rpcCompletedCount || 0) + 1;
 
-      if (result?.ok && ['set-label', 'set-config', 'switch-account', 'refresh-live', 'reorder-accounts'].includes(parsed?.action)) {
+      if (result?.ok && ['set-label', 'set-config', 'switch-account', 'refresh-live', 'reorder-accounts', 'set-hidden'].includes(parsed?.action)) {
         if (this._lastWatchSig) {
           this._lastWatchSig = this._computeWatchFilesSignature();
         }

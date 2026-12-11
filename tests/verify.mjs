@@ -9,10 +9,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   applyAccountOrder,
+  compareAccountsByQuota,
   decryptAccountEnvelope,
   encryptAccountEnvelope,
   getAccountOrder,
   getConfig,
+  getHiddenAccounts,
   getLabels,
   listAccounts,
   loadStorageKey,
@@ -22,10 +24,13 @@ import {
   readWindowsCredential,
   redactSecrets,
   resolveEffectiveWindowQuota,
+  setAccountHidden,
   setAccountOrder,
   setConfig,
+  setHiddenAccounts,
   setLabel,
   sha256Hex,
+  sortAccountsByDefaultQuota,
   writeAccountRecord,
 } from '../sidecars/daemon/cockpit-store.mjs';
 import {
@@ -150,6 +155,7 @@ function createTempCockpitFixture(tmpRoot) {
     currentAccountPath: path.join(cockpitDir, 'current_account.json'),
     labelsFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-labels.json'),
     orderFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-order.json'),
+    hiddenFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-hidden.json'),
     configFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-config.json'),
   };
 
@@ -421,9 +427,10 @@ async function main() {
         'utf8'
       );
       const expiredListed = await listAccounts({ ...storeOpts, nowMs: nowSec * 1000, skipCredRead: true });
-      assert.equal(expiredListed.accounts[1].quota5h, 100, 'End-to-end expired 5h cache should list as 100%');
-      assert.equal(expiredListed.accounts[1].reset5h, 'Hazır', 'End-to-end expired 5h reset should list as Hazır');
-      assert.equal(typeof expiredListed.accounts[1].reset5hAtMs, 'number', 'Account record should expose numeric reset5hAtMs');
+      assert.equal(expiredListed.accounts[0].id, acc2.id, 'Expired 5h (100%) account must default-sort ahead of 79% account');
+      assert.equal(expiredListed.accounts[0].quota5h, 100, 'End-to-end expired 5h cache should list as 100%');
+      assert.equal(expiredListed.accounts[0].reset5h, 'Hazır', 'End-to-end expired 5h reset should list as Hazır');
+      assert.equal(typeof expiredListed.accounts[0].reset5hAtMs, 'number', 'Account record should expose numeric reset5hAtMs');
 
       // C) Native switch dry-run: default launchOnSwitch=true, conditional OAuth refresh, atomic writes, 0 .bak
       const fetchCalls = [];
@@ -1879,7 +1886,22 @@ $obj = @{
 
               const api = window.__agAccountSwitcherUi;
               const origCall = window.__agAccountSwitcherCall;
-              const waitTick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+              const flushTick = () => new Promise((resolve) => {
+                const mc = new MessageChannel();
+                mc.port1.onmessage = () => resolve();
+                mc.port2.postMessage(null);
+              });
+              const waitTick = async (ms = 0) => {
+                if (ms > 0) {
+                  await new Promise((r) => setTimeout(r, ms));
+                }
+                await flushTick();
+                await flushTick();
+              };
+              const scheduleMock = (delayMs, fn) => {
+                if (delayMs > 0) setTimeout(fn, delayMs);
+                else queueMicrotask(fn);
+              };
               const getDomIds = () =>
                 Array.from(document.querySelectorAll('#ag-as-popover .ag-as-row')).map((r) => r.getAttribute('data-account-id'));
 
@@ -1917,23 +1939,23 @@ $obj = @{
                   }
                 };
                 if (msg.action === 'list-accounts' || msg.action === 'refresh-cache') {
-                  setTimeout(() => respond({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' }), 0);
+                  scheduleMock(0, () => respond({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' }));
                 } else if (msg.action === 'reorder-accounts') {
                   const delay = reorderDelayMs;
                   const shouldFail = failNextReorder;
                   failNextReorder = false;
-                  setTimeout(() => {
+                  scheduleMock(delay, () => {
                     if (shouldFail) {
                       respond({ ok: false, error: 'Disk write failed (simulated)' });
                     } else {
                       reorderServer(msg.payload?.accountIds || []);
                       respond({ ok: true, order: serverAccounts.map((a) => a.id), accounts: serverAccounts.slice(), activeId: 'qa-ord-1' });
                     }
-                  }, delay);
+                  });
                 } else if (msg.action === 'switch-account') {
-                  setTimeout(() => respond({ ok: false, error: 'mock-switch-intercepted' }), 0);
+                  scheduleMock(0, () => respond({ ok: false, error: 'mock-switch-intercepted' }));
                 } else {
-                  setTimeout(() => respond({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' }), 0);
+                  scheduleMock(0, () => respond({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' }));
                 }
               };
 
@@ -1941,7 +1963,7 @@ $obj = @{
                 // Inject synthetic 3-account state and open popover
                 window.__agAccountSwitcherOnUpdate({ ok: true, accounts: serverAccounts.slice(), activeId: 'qa-ord-1' });
                 api.openPopover();
-                await waitTick(40);
+                await waitTick();
 
                 const initialDom = getDomIds();
                 const firstUpDisabled = Boolean(document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-1"] .ag-as-move-btn[data-dir="up"]')?.disabled);
@@ -1951,14 +1973,14 @@ $obj = @{
                 // 1) Accessible up button click on row 2 (qa-ord-2 -> top)
                 document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-2"] .ag-as-move-btn[data-dir="up"]').click();
                 const afterUpOptimistic = getDomIds();
-                await waitTick(40);
+                await waitTick();
                 const afterUpConfirmed = getDomIds();
 
                 // 2) Keyboard ArrowDown on qa-ord-2 drag handle -> back to index 1
                 const handle2 = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-2"] .ag-as-drag-handle');
                 handle2.focus();
                 handle2.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-                await waitTick(40);
+                await waitTick();
                 const afterKeyDown = getDomIds();
                 const focusPreservedOnHandle = Boolean(
                   document.activeElement &&
@@ -1970,7 +1992,7 @@ $obj = @{
                 const main3 = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-3"] .ag-as-row-main');
                 main3.focus();
                 main3.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true }));
-                await waitTick(40);
+                await waitTick();
                 const afterAltUp = getDomIds(); // [qa-ord-1, qa-ord-3, qa-ord-2]
 
                 // 4) Pointer drag-and-drop on .ag-as-row-main (qa-ord-1 down to bottom) + click suppression
@@ -1988,19 +2010,19 @@ $obj = @{
                 // Immediate trailing click after drag must be suppressed (no switch-account)
                 const main1After = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-1"] .ag-as-row-main');
                 main1After?.click();
-                await waitTick(40);
+                await waitTick();
                 const afterDragIds = getDomIds(); // [qa-ord-3, qa-ord-2, qa-ord-1]
                 const switchesAfterDrag = rpcLog.filter((r) => r.action === 'switch-account').length;
 
                 // 5) Inline label edit disables drag handles & move buttons
                 const editBtn3 = document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-3"] .ag-as-edit-btn');
                 editBtn3.click();
-                await waitTick(20);
+                await waitTick();
                 const editInputPresent = Boolean(document.querySelector('#ag-as-popover .ag-as-label-input'));
                 const handlesAllDisabledDuringEdit = Array.from(document.querySelectorAll('#ag-as-popover .ag-as-drag-handle')).every((b) => b.disabled);
                 const movesAllDisabledDuringEdit = Array.from(document.querySelectorAll('#ag-as-popover .ag-as-move-btn')).every((b) => b.disabled);
                 document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-                await waitTick(20);
+                await waitTick();
                 const editClosedByEsc = !document.querySelector('#ag-as-popover .ag-as-label-input');
 
                 // 6) API failure rollback + error toast
@@ -2010,7 +2032,7 @@ $obj = @{
                 const failPromise = api.moveAccount('qa-ord-1', -1);
                 const optimisticDuringFail = getDomIds();
                 const failRes = await failPromise;
-                await waitTick(30);
+                await waitTick();
                 const orderAfterFail = getDomIds();
                 const errorToastShown = document.getElementById('ag-as-toast')?.getAttribute('data-tone') === 'error';
                 reorderDelayMs = 0;
@@ -2020,7 +2042,7 @@ $obj = @{
                 const pA = api.moveAccount('qa-ord-1', -1); // [qa-ord-3, qa-ord-1, qa-ord-2]
                 const pB = api.moveAccount('qa-ord-1', -1); // [qa-ord-1, qa-ord-3, qa-ord-2]
                 await Promise.all([pA, pB]);
-                await waitTick(40);
+                await waitTick();
                 const afterCoalesceIds = getDomIds();
                 reorderDelayMs = 0;
 
@@ -2028,15 +2050,15 @@ $obj = @{
                 await waitTick(280);
                 const switchesBeforeClick = rpcLog.filter((r) => r.action === 'switch-account').length;
                 document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-ord-3"] .ag-as-row-main').click();
-                await waitTick(40);
+                await waitTick();
                 const switchesAfterClick = rpcLog.filter((r) => r.action === 'switch-account').length;
 
                 // 9) Single-account state hides drag handles and move buttons
                 api.openPopover();
-                await waitTick(20);
+                await waitTick();
                 serverAccounts = [serverAccounts[0]];
                 window.__agAccountSwitcherOnUpdate({ ok: true, accounts: serverAccounts.slice(), activeId: serverAccounts[0].id });
-                await waitTick(20);
+                await waitTick();
                 const singleHandles = document.querySelectorAll('#ag-as-popover .ag-as-drag-handle').length;
                 const singleMoves = document.querySelectorAll('#ag-as-popover .ag-as-move-btn').length;
 
@@ -2078,7 +2100,7 @@ $obj = @{
               }
             })()`,
             true,
-            10000
+            20000
           );
 
           if (!res?.isHost) continue;
@@ -2120,6 +2142,420 @@ $obj = @{
 
       assert.ok(ranInteractive, 'No eligible live Antigravity host found for interactive UI reorder verification');
       return interactiveSummary;
+    });
+
+    // 14. Default quota sorting (5h DESC -> 7d DESC) + hidden accounts persistence & RPC broadcast
+    await runCheck('14. Default 5h->7d quota sorting & hidden accounts store/RPC/broadcast', async () => {
+      // A) Pure comparator & default sort unit checks
+      const sample = [
+        { id: 'full-low-wk', quota5h: 100, quotaWeekly: 40, disabled: false },
+        { id: 'mid-high-wk', quota5h: 80, quotaWeekly: 100, disabled: false },
+        { id: 'full-high-wk', quota5h: 100, quotaWeekly: 95, disabled: false },
+        { id: 'disabled-full', quota5h: 100, quotaWeekly: 100, disabled: true },
+        { id: 'null-5h', quota5h: null, quotaWeekly: 100, disabled: false },
+        { id: 'zero-5h', quota5h: 0, quotaWeekly: 90, disabled: false },
+        { id: 'full-mid-wk', quota5h: 100, quotaWeekly: 70, disabled: false },
+        { id: 'mid-low-wk', quota5h: 80, quotaWeekly: 55, disabled: false },
+      ];
+      assert.deepEqual(
+        sortAccountsByDefaultQuota(sample).map((x) => x.id),
+        [
+          'full-high-wk',
+          'full-mid-wk',
+          'full-low-wk',
+          'mid-high-wk',
+          'mid-low-wk',
+          'zero-5h',
+          'null-5h',
+          'disabled-full',
+        ],
+        'Default quota sort must rank 5h DESC (full 100% first), then 7d DESC, then null, then disabled'
+      );
+      assert.equal(
+        compareAccountsByQuota({ quota5h: 100, quotaWeekly: 80 }, { quota5h: 100, quotaWeekly: 80 }),
+        0,
+        'Equal 5h and 7d must tie-break stably'
+      );
+
+      // B) End-to-end fixture with 4 accounts: all 5h=100% sorted by 7d DESC, plus mixed 5h
+      const sortDir = path.join(tmpRoot, 'quota-sort-hidden');
+      const { storeOpts, acc1, acc2, nowSec } = createTempCockpitFixture(sortDir);
+      const makeAcc = (id, email, tier) => ({
+        id,
+        email,
+        disabled: false,
+        last_used: nowSec - 200,
+        token: {
+          access_token: `ya29.test-${id}`,
+          refresh_token: `1//test-${id}`,
+          expires_in: 3600,
+          expiry_timestamp: nowSec + 3600,
+          token_type: 'Bearer',
+          email,
+        },
+        quota: { subscription_tier: tier },
+      });
+      const acc3 = makeAcc('acc-gamma-003', 'gamma.sort@example.com', 'g1-pro-tier');
+      const acc4 = makeAcc('acc-delta-004', 'delta.sort@example.com', 'g1-pro-tier');
+      writeAccountRecord(acc3.id, acc3, storeOpts);
+      writeAccountRecord(acc4.id, acc4, storeOpts);
+      {
+        const db = new DatabaseSync(storeOpts.sqlitePath);
+        const ins = db.prepare(
+          'INSERT INTO summaries (source, position, account_id, email, created_at, last_used, plan_type) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        );
+        ins.run('antigravity', 2, acc3.id, acc3.email, nowSec - 800, acc3.last_used, 'g1-pro-tier');
+        ins.run('antigravity', 3, acc4.id, acc4.email, nowSec - 700, acc4.last_used, 'g1-pro-tier');
+        db.close();
+      }
+      const writeCache = (email, f5, fW) => {
+        const hash = sha256Hex(email.trim().toLowerCase());
+        fs.writeFileSync(
+          path.join(storeOpts.cacheDir, `${hash}.json`),
+          JSON.stringify({
+            updatedAt: nowSec,
+            payload: {
+              quota_summary: {
+                groups: [
+                  {
+                    displayName: 'Gemini Pro',
+                    buckets: [
+                      { window: '5h', remainingFraction: f5, resetTime: new Date((nowSec + 7200) * 1000).toISOString() },
+                      { window: 'weekly', remainingFraction: fW, resetTime: new Date((nowSec + 432000) * 1000).toISOString() },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          'utf8'
+        );
+      };
+      // acc1: 100% / 45%, acc2: 75% / 99%, acc3: 100% / 92%, acc4: 100% / 70%
+      writeCache(acc1.email, 1.0, 0.45);
+      writeCache(acc2.email, 0.75, 0.99);
+      writeCache(acc3.email, 1.0, 0.92);
+      writeCache(acc4.email, 1.0, 0.70);
+
+      const defaultListed = await listAccounts({ ...storeOpts, nowMs: nowSec * 1000, skipCredRead: true });
+      assert.equal(defaultListed.hasCustomOrder, false, 'hasCustomOrder must be false without saved order');
+      assert.deepEqual(
+        defaultListed.accounts.map((a) => a.id),
+        [acc3.id, acc4.id, acc1.id, acc2.id],
+        'Default listAccounts must sort 5h=100% accounts by 7d DESC (92 -> 70 -> 45), then 5h=75%'
+      );
+      assert.deepEqual(defaultListed.hiddenIds, []);
+      assert.equal(defaultListed.accounts.every((a) => a.hidden === false), true);
+
+      // Manual override still works, and [] reset returns to 5h->7d quota order
+      setAccountOrder([acc2.id, acc1.id, acc4.id, acc3.id], storeOpts);
+      const customListed = await listAccounts({ ...storeOpts, nowMs: nowSec * 1000, skipCredRead: true });
+      assert.equal(customListed.hasCustomOrder, true);
+      assert.deepEqual(customListed.accounts.map((a) => a.id), [acc2.id, acc1.id, acc4.id, acc3.id]);
+      setAccountOrder([], storeOpts);
+      const resetListed = await listAccounts({ ...storeOpts, nowMs: nowSec * 1000, skipCredRead: true });
+      assert.equal(resetListed.hasCustomOrder, false);
+      assert.deepEqual(resetListed.accounts.map((a) => a.id), [acc3.id, acc4.id, acc1.id, acc2.id]);
+
+      // C) Hidden accounts store CRUD, corrupt fallback & validation
+      assert.deepEqual(getHiddenAccounts(storeOpts), []);
+      const h1 = setAccountHidden(acc2.id, true, storeOpts);
+      assert.equal(h1.hidden, true);
+      assert.deepEqual(h1.hiddenIds, [acc2.id]);
+      assert.ok(fs.existsSync(storeOpts.hiddenFile), 'hiddenFile must be persisted atomically');
+
+      const withHidden = await listAccounts({ ...storeOpts, nowMs: nowSec * 1000, skipCredRead: true });
+      assert.deepEqual(withHidden.hiddenIds, [acc2.id]);
+      assert.equal(withHidden.accounts.find((a) => a.id === acc2.id)?.hidden, true);
+      assert.equal(withHidden.accounts.find((a) => a.id === acc3.id)?.hidden, false);
+
+      setHiddenAccounts([acc4.id, acc2.id, acc4.id], storeOpts);
+      assert.deepEqual(getHiddenAccounts(storeOpts), [acc4.id, acc2.id]);
+      setAccountHidden(acc4.id, false, storeOpts);
+      assert.deepEqual(getHiddenAccounts(storeOpts), [acc2.id]);
+
+      const hiddenDiskBefore = fs.readFileSync(storeOpts.hiddenFile, 'utf8');
+      for (const bad of [
+        ['../evil', true],
+        ['', true],
+        [acc1.id, 'yes'],
+        [acc1.id, 1],
+        [acc1.id, null],
+      ]) {
+        assert.throws(() => setAccountHidden(bad[0], bad[1], storeOpts));
+      }
+      assert.equal(fs.readFileSync(storeOpts.hiddenFile, 'utf8'), hiddenDiskBefore, 'Invalid setAccountHidden must not alter disk');
+
+      // Corrupt hiddenFile falls back cleanly
+      fs.writeFileSync(storeOpts.hiddenFile, '{broken-json', 'utf8');
+      assert.deepEqual(getHiddenAccounts(storeOpts), []);
+
+      // D) RPC set-hidden, watch signature, multi-session broadcast & anti-self-echo
+      const rpcOpts = { storeOpts: { ...storeOpts, nowMs: nowSec * 1000, skipCredRead: true } };
+      const rHide = await handleRpcRequest(
+        { action: 'set-hidden', payload: { accountId: acc1.id, hidden: true } },
+        rpcOpts
+      );
+      assert.equal(rHide.ok, true);
+      assert.equal(rHide.hidden, true);
+      assert.deepEqual(rHide.hiddenIds, [acc1.id]);
+      assert.equal(JSON.stringify(rHide).includes('@'), false, 'set-hidden RPC must not leak @');
+
+      const rBadHide = await handleRpcRequest(
+        { action: 'set-hidden', payload: { accountId: 'user@example.com/bad', hidden: true } },
+        rpcOpts
+      );
+      assert.equal(rBadHide.ok, false);
+      assert.equal(JSON.stringify(rBadHide).includes('@'), false, 'Failed set-hidden must redact @');
+
+      const daemon = new AccountSwitcherDaemon({ storeOpts: { ...storeOpts, nowMs: nowSec * 1000, skipCredRead: true } });
+      daemon.running = true;
+      const sigBefore = daemon._computeWatchFilesSignature();
+      setAccountHidden(acc2.id, true, storeOpts);
+      const sigAfter = daemon._computeWatchFilesSignature();
+      assert.notEqual(sigBefore, sigAfter, '_computeWatchFilesSignature must detect hiddenFile changes');
+
+      const originEvals = [];
+      const otherEvals = [];
+      const makeEntry = (sink) => ({
+        mainFrameId: 'frame-main',
+        contextFrames: new Map([[1, { frameId: 'frame-main', isDefault: true, type: 'default' }]]),
+        rpcCompletedCount: 0,
+        session: { closed: false, evaluate: async (expr) => { sink.push(expr); }, close: () => {} },
+      });
+      const originEntry = makeEntry(originEvals);
+      const otherEntry = makeEntry(otherEvals);
+      daemon.sessions.set('ws://h-origin', originEntry);
+      daemon.sessions.set('ws://h-other', otherEntry);
+      daemon._lastWatchSig = daemon._computeWatchFilesSignature();
+
+      await daemon._handleBindingCall(originEntry, {
+        name: BINDING_NAME,
+        executionContextId: 1,
+        payload: JSON.stringify({
+          id: 'req-hide-1',
+          action: 'set-hidden',
+          payload: { accountId: acc1.id, hidden: false },
+        }),
+      });
+      assert.equal(originEvals.length, 1);
+      assert.ok(originEvals[0].includes('"ok":true'));
+      assert.equal(otherEvals.length, 1, 'Other session must receive set-hidden live broadcast');
+      assert.ok(otherEvals[0].includes(UPDATE_FN));
+      await daemon._pushUpdatesIfFilesChanged();
+      assert.equal(otherEvals.length, 1, 'set-hidden must refresh _lastWatchSig to avoid self-echo');
+
+      return 'Default 5h->7d quota sorting, custom order override/reset, hidden CRUD/validation, watch sig & broadcast verified';
+    });
+
+    // 15. Live CDP interactive verification: hide/unhide UX, hidden section & default 5h->7d sorting + Oto reset
+    await runCheck('15. Live CDP interactive hide/unhide & default quota sort + Oto reset', async () => {
+      const uiSrc = fs.readFileSync(path.join(DAEMON_DIR, 'ui-client.js'), 'utf8');
+      for (const tok of [
+        'ag-as-hide-btn',
+        'ag-as-head-toggle',
+        'ag-as-hidden-sep',
+        'set-hidden',
+        'toggle-hidden',
+        'reset-order',
+        'compareUiAccountsByQuota',
+        'setAccountHidden',
+        'resetOrder',
+      ]) {
+        assert.ok(uiSrc.includes(tok), `ui-client.js missing hide/sort token: ${tok}`);
+      }
+
+      const port = discoverActivePort();
+      assert.ok(port, 'Antigravity DevToolsActivePort not found');
+      const targetsRes = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      const targets = await targetsRes.json();
+      const eligible = targets.filter(isEligibleTarget);
+      assert.ok(eligible.length >= 1, 'No eligible Antigravity targets');
+
+      let ranInteractive = false;
+      for (const target of eligible) {
+        const session = await CdpSession.connect(target.webSocketDebuggerUrl, 4000);
+        const pageExceptions = [];
+        try {
+          session.on('Runtime.exceptionThrown', (params) => {
+            pageExceptions.push(params?.exceptionDetails?.text || 'exception');
+          });
+          await session.send('Runtime.enable', {}, 4000);
+
+          const res = await session.evaluate(
+            `(async () => {
+              const isHost = Boolean(document.body && (document.body.classList.contains('theme-standalone') || document.body.classList.contains('monaco-workbench') || document.querySelector('[data-testid="sidebar-split"], div[role="navigation"][aria-label="Sidebar"], .monaco-workbench')));
+              if (!isHost || !window.__agAccountSwitcherUi) return { isHost: false };
+
+              const api = window.__agAccountSwitcherUi;
+              const origCall = window.__agAccountSwitcherCall;
+              const flushTick = () => new Promise((resolve) => {
+                const mc = new MessageChannel();
+                mc.port1.onmessage = () => resolve();
+                mc.port2.postMessage(null);
+              });
+              const waitTick = async () => {
+                await flushTick();
+                await flushTick();
+              };
+              const getVisibleIds = () =>
+                Array.from(document.querySelectorAll('#ag-as-popover .ag-as-row:not(.is-hidden-row)')).map((r) => r.getAttribute('data-account-id'));
+              const getHiddenIds = () =>
+                Array.from(document.querySelectorAll('#ag-as-popover .ag-as-row.is-hidden-row')).map((r) => r.getAttribute('data-account-id'));
+
+              const quotaRank = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : -1);
+              const defaultSort = (list) => list.slice().sort((a, b) => {
+                const q5 = quotaRank(b.quota5h) - quotaRank(a.quota5h);
+                if (q5 !== 0) return q5;
+                return quotaRank(b.quotaWeekly) - quotaRank(a.quotaWeekly);
+              });
+
+              let serverAccounts = [
+                { id: 'qa-hs-1', label: 'FullLow', defaultLabel: 'FullLow', hasCustomLabel: false, isCurrent: true, hidden: false, disabled: false, tier: 'PRO', quota5h: 100, quotaWeekly: 40, reset5h: 'Hazır', resetWeekly: '5d' },
+                { id: 'qa-hs-2', label: 'MidHigh', defaultLabel: 'MidHigh', hasCustomLabel: false, isCurrent: false, hidden: false, disabled: false, tier: 'PRO', quota5h: 65, quotaWeekly: 98, reset5h: '2h', resetWeekly: '6d' },
+                { id: 'qa-hs-3', label: 'FullHigh', defaultLabel: 'FullHigh', hasCustomLabel: false, isCurrent: false, hidden: false, disabled: false, tier: 'ULTRA', quota5h: 100, quotaWeekly: 95, reset5h: 'Hazır', resetWeekly: '6d' },
+                { id: 'qa-hs-4', label: 'FullMid', defaultLabel: 'FullMid', hasCustomLabel: false, isCurrent: false, hidden: false, disabled: false, tier: 'PRO', quota5h: 100, quotaWeekly: 70, reset5h: 'Hazır', resetWeekly: '4d' },
+              ];
+              let customOrderIds = [];
+
+              const buildServerList = () => {
+                const base = defaultSort(serverAccounts);
+                if (!customOrderIds.length) return base;
+                const byId = new Map(base.map((a) => [a.id, a]));
+                const out = [];
+                const seen = new Set();
+                for (const id of customOrderIds) {
+                  if (byId.has(id) && !seen.has(id)) { seen.add(id); out.push(byId.get(id)); }
+                }
+                for (const a of base) if (!seen.has(a.id)) out.push(a);
+                return out;
+              };
+
+              window.__agAccountSwitcherCall = (raw) => {
+                const msg = JSON.parse(raw);
+                const respond = (result) => {
+                  if (typeof window.__agAccountSwitcherResolve === 'function') {
+                    window.__agAccountSwitcherResolve(msg.id, JSON.stringify(result));
+                  }
+                };
+                if (msg.action === 'list-accounts' || msg.action === 'refresh-cache') {
+                  queueMicrotask(() => respond({ ok: true, accounts: buildServerList(), activeId: 'qa-hs-1', hasCustomOrder: customOrderIds.length > 0 }));
+                } else if (msg.action === 'set-hidden') {
+                  serverAccounts = serverAccounts.map((a) => (a.id === msg.payload.accountId ? { ...a, hidden: Boolean(msg.payload.hidden) } : a));
+                  queueMicrotask(() => respond({ ok: true, accounts: buildServerList(), activeId: 'qa-hs-1', hasCustomOrder: customOrderIds.length > 0 }));
+                } else if (msg.action === 'reorder-accounts') {
+                  customOrderIds = Array.isArray(msg.payload?.accountIds) ? msg.payload.accountIds.slice() : [];
+                  queueMicrotask(() => respond({ ok: true, order: customOrderIds, accounts: buildServerList(), activeId: 'qa-hs-1', hasCustomOrder: customOrderIds.length > 0 }));
+                } else {
+                  queueMicrotask(() => respond({ ok: true, accounts: buildServerList(), activeId: 'qa-hs-1', hasCustomOrder: customOrderIds.length > 0 }));
+                }
+              };
+
+              try {
+                window.__agAccountSwitcherOnUpdate({ ok: true, accounts: buildServerList(), activeId: 'qa-hs-1', hasCustomOrder: false });
+                api.openPopover();
+                await waitTick();
+
+                // 1) Default sorting: 5h=100% first sorted by 7d DESC (95 -> 70 -> 40), then 5h=65%
+                const defaultVisible = getVisibleIds();
+                const hiddenToggleInitiallyAbsent = !document.querySelector('#ag-as-popover [data-ag-as-action="toggle-hidden"]');
+                const resetOrderInitiallyAbsent = !document.querySelector('#ag-as-popover [data-ag-as-action="reset-order"]');
+
+                // 2) Hide qa-hs-4 via row eye-off button
+                document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-hs-4"] .ag-as-hide-btn').click();
+                await waitTick();
+                const visibleAfterHide = getVisibleIds();
+                const hiddenRowsCollapsed = getHiddenIds();
+                const hiddenToggleText = document.querySelector('#ag-as-popover [data-ag-as-action="toggle-hidden"]')?.textContent?.trim() || '';
+
+                // 3) Toggle hidden section open via header button
+                document.querySelector('#ag-as-popover [data-ag-as-action="toggle-hidden"]').click();
+                await waitTick();
+                const hiddenRowsExpanded = getHiddenIds();
+
+                // 4) Unhide qa-hs-4 via hidden row eye button -> returns to its quota-sorted position
+                document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-hs-4"] .ag-as-hide-btn').click();
+                await waitTick();
+                const visibleAfterUnhide = getVisibleIds();
+                const hiddenToggleGoneAfterUnhide = !document.querySelector('#ag-as-popover [data-ag-as-action="toggle-hidden"]');
+
+                // 5) Manual reorder activates Oto reset button, clicking Oto restores default 5h->7d sort
+                document.querySelector('#ag-as-popover .ag-as-row[data-account-id="qa-hs-2"] .ag-as-move-btn[data-dir="up"]').click();
+                await waitTick();
+                const visibleAfterManualMove = getVisibleIds();
+                const resetOrderBtnPresent = Boolean(document.querySelector('#ag-as-popover [data-ag-as-action="reset-order"]'));
+                document.querySelector('#ag-as-popover [data-ag-as-action="reset-order"]').click();
+                await waitTick();
+                const visibleAfterOtoReset = getVisibleIds();
+                const resetOrderGoneAfterReset = !document.querySelector('#ag-as-popover [data-ag-as-action="reset-order"]');
+
+                // 6) Hiding all accounts displays empty state with reveal button
+                for (const id of ['qa-hs-3', 'qa-hs-4', 'qa-hs-1', 'qa-hs-2']) {
+                  await api.setAccountHidden(id, true);
+                }
+                await waitTick();
+                const allHiddenVisibleCount = getVisibleIds().length;
+                const hasRevealEmptyLink = Boolean(document.querySelector('#ag-as-popover [data-ag-as-action="reveal-hidden-empty"]'));
+
+                return {
+                  isHost: true,
+                  defaultVisible,
+                  hiddenToggleInitiallyAbsent,
+                  resetOrderInitiallyAbsent,
+                  visibleAfterHide,
+                  hiddenRowsCollapsed,
+                  hiddenToggleText,
+                  hiddenRowsExpanded,
+                  visibleAfterUnhide,
+                  hiddenToggleGoneAfterUnhide,
+                  visibleAfterManualMove,
+                  resetOrderBtnPresent,
+                  visibleAfterOtoReset,
+                  resetOrderGoneAfterReset,
+                  allHiddenVisibleCount,
+                  hasRevealEmptyLink,
+                };
+              } finally {
+                window.__agAccountSwitcherCall = origCall;
+                api.closePopover();
+                const toastNode = document.getElementById('ag-as-toast');
+                if (toastNode && toastNode.parentNode) toastNode.parentNode.removeChild(toastNode);
+                await api.refresh().catch(() => {});
+              }
+            })()`,
+            true,
+            20000
+          );
+
+          if (!res?.isHost) continue;
+          ranInteractive = true;
+
+          assert.deepEqual(res.defaultVisible, ['qa-hs-3', 'qa-hs-4', 'qa-hs-1', 'qa-hs-2'], 'Default popover order must sort 5h=100% by 7d DESC then lower 5h');
+          assert.equal(res.hiddenToggleInitiallyAbsent, true);
+          assert.equal(res.resetOrderInitiallyAbsent, true);
+          assert.deepEqual(res.visibleAfterHide, ['qa-hs-3', 'qa-hs-1', 'qa-hs-2'], 'Hidden account must disappear from main list');
+          assert.deepEqual(res.hiddenRowsCollapsed, [], 'Hidden rows must stay collapsed until toggled');
+          assert.equal(res.hiddenToggleText, '1', 'Header toggle must show hidden count 1');
+          assert.deepEqual(res.hiddenRowsExpanded, ['qa-hs-4'], 'Toggling header button must reveal hidden rows');
+          assert.deepEqual(res.visibleAfterUnhide, ['qa-hs-3', 'qa-hs-4', 'qa-hs-1', 'qa-hs-2'], 'Unhiding must restore account into quota-sorted position');
+          assert.equal(res.hiddenToggleGoneAfterUnhide, true);
+          assert.deepEqual(res.visibleAfterManualMove, ['qa-hs-3', 'qa-hs-4', 'qa-hs-2', 'qa-hs-1'], 'Manual move must still override order');
+          assert.equal(res.resetOrderBtnPresent, true, 'Oto reset button must appear when custom order is active');
+          assert.deepEqual(res.visibleAfterOtoReset, ['qa-hs-3', 'qa-hs-4', 'qa-hs-1', 'qa-hs-2'], 'Clicking Oto must restore default 5h->7d quota order');
+          assert.equal(res.resetOrderGoneAfterReset, true);
+          assert.equal(res.allHiddenVisibleCount, 0);
+          assert.equal(res.hasRevealEmptyLink, true, 'All-hidden state must offer reveal hidden button');
+          assert.equal(pageExceptions.length, 0, `Page exceptions: ${pageExceptions.join('; ')}`);
+          break;
+        } finally {
+          session.close();
+        }
+      }
+
+      assert.ok(ranInteractive, 'No eligible live Antigravity host found for interactive hide/sort verification');
+      return 'Default 5h->7d sort, row hide/unhide, header hidden toggle, all-hidden state & Oto reset verified live via CDP';
     });
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

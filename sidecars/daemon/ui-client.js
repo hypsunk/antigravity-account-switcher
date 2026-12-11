@@ -135,6 +135,32 @@
     );
   }
 
+  function eyeOffIconSvg(size) {
+    return createSvg(size || 12, size || 12, [
+      { tag: 'path', attrs: { d: 'M9.88 9.88a3 3 0 1 0 4.24 4.24' } },
+      { tag: 'path', attrs: { d: 'M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68' } },
+      { tag: 'path', attrs: { d: 'M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61' } },
+      { tag: 'line', attrs: { x1: '2', y1: '2', x2: '22', y2: '22' } },
+    ]);
+  }
+
+  function eyeIconSvg(size) {
+    return createSvg(size || 12, size || 12, [
+      { tag: 'path', attrs: { d: 'M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z' } },
+      { tag: 'circle', attrs: { cx: '12', cy: '12', r: '3' } },
+    ]);
+  }
+
+  function sortIconSvg(size) {
+    return createSvg(size || 11.5, size || 11.5, [
+      { tag: 'path', attrs: { d: 'M3 16l4 4 4-4' } },
+      { tag: 'path', attrs: { d: 'M7 20V4' } },
+      { tag: 'path', attrs: { d: 'M11 4h10' } },
+      { tag: 'path', attrs: { d: 'M11 8h7' } },
+      { tag: 'path', attrs: { d: 'M11 12h4' } },
+    ]);
+  }
+
   // =========================================================================
   // RPC BRIDGE & LIVE PUSH HANDLER
   // =========================================================================
@@ -180,6 +206,8 @@
       }
       state.accounts = data.accounts;
       state.activeId = nextActiveId;
+      syncOrderMetaFromResponse(data);
+      if (!state.accounts.some((a) => a.hidden)) state.showHidden = false;
       state.loading = false;
       syncFromPulseShadowDom();
       updateFooterContent();
@@ -247,6 +275,8 @@
   const state = {
     accounts: [],
     activeId: null,
+    hasCustomOrder: false,
+    showHidden: false,
     liveQuota: null, // { quota5h, quotaWeekly, reset5h, resetWeekly, updatedAtMs }
     loading: true,
     isRefreshing: false,
@@ -279,6 +309,7 @@
   let reorderFlushPromise = null;
   let pendingReorderIds = null;
   let reorderRollbackAccounts = null;
+  let reorderRollbackCustomOrder = false;
   let dragState = null;
   let dragAutoScrollRaf = 0;
   let deferredPushUpdate = null;
@@ -407,6 +438,49 @@
   function isAccountActive(acc) {
     if (!acc) return false;
     return state.activeId ? acc.id === state.activeId : !!acc.isCurrent;
+  }
+
+  function syncOrderMetaFromResponse(data) {
+    if (!data || typeof data !== 'object') return;
+    if (typeof data.hasCustomOrder === 'boolean') {
+      state.hasCustomOrder = data.hasCustomOrder;
+    } else if (Array.isArray(data.order)) {
+      state.hasCustomOrder = data.order.length > 0;
+    }
+  }
+
+  function quotaRankValue(val) {
+    return typeof val === 'number' && Number.isFinite(val) ? val : -1;
+  }
+
+  function compareUiAccountsByQuota(a, b, nowMs) {
+    const disA = a?.disabled ? 1 : 0;
+    const disB = b?.disabled ? 1 : 0;
+    if (disA !== disB) return disA - disB;
+    const effA = getEffectiveQuota(a, nowMs);
+    const effB = getEffectiveQuota(b, nowMs);
+    const q5A = quotaRankValue(effA.quota5h);
+    const q5B = quotaRankValue(effB.quota5h);
+    if (q5A !== q5B) return q5B - q5A;
+    const qWA = quotaRankValue(effA.quotaWeekly);
+    const qWB = quotaRankValue(effB.quotaWeekly);
+    if (qWA !== qWB) return qWB - qWA;
+    return 0;
+  }
+
+  function getDisplayAccounts(nowMs) {
+    if (!state.accounts.length) return [];
+    if (state.hasCustomOrder) return state.accounts.slice();
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    return state.accounts.slice().sort((a, b) => compareUiAccountsByQuota(a, b, now));
+  }
+
+  function getVisibleAccounts(nowMs) {
+    return getDisplayAccounts(nowMs).filter((a) => !a.hidden);
+  }
+
+  function getHiddenAccountsList(nowMs) {
+    return getDisplayAccounts(nowMs).filter((a) => Boolean(a.hidden));
   }
 
   function getEffectiveQuota(acc, nowMs) {
@@ -663,10 +737,11 @@
     const fSig = `${act?.id || ''}|${act?.tier || ''}|${effAct.quota5h ?? ''}|${effAct.quotaWeekly ?? ''}|${effAct.reset5h || ''}|${effAct.resetWeekly || ''}`;
     let pSig = '';
     if (state.popoverOpen && state.accounts.length) {
-      pSig = state.accounts
+      const ordered = getDisplayAccounts(nowMs);
+      pSig = `${state.hasCustomOrder ? '1' : '0'}|${state.showHidden ? '1' : '0'}|` + ordered
         .map((a) => {
           const e = getEffectiveQuota(a, nowMs);
-          return `${a.id}:${e.quota5h ?? ''}:${e.quotaWeekly ?? ''}:${e.reset5h || ''}:${e.resetWeekly || ''}`;
+          return `${a.id}:${a.hidden ? 'H' : 'V'}:${e.quota5h ?? ''}:${e.quotaWeekly ?? ''}:${e.reset5h || ''}:${e.resetWeekly || ''}`;
         })
         .join(';');
     }
@@ -1011,7 +1086,7 @@
       z-index: 99999;
       display: flex;
       flex-direction: column;
-      width: 356px;
+      width: 380px;
       max-width: calc(100vw - 16px);
       background: var(--ag-cs-popover-bg, var(--popover, var(--card, #1B1D25)));
       backdrop-filter: blur(12px);
@@ -1104,6 +1179,54 @@
       flex-shrink: 0;
     }
 
+    #${POPOVER_ID} .ag-as-head-toggle {
+      appearance: none;
+      border: 0 !important;
+      background: transparent !important;
+      background-color: transparent !important;
+      box-shadow: none !important;
+      outline: none;
+      color: var(--muted-foreground, #8E91A1);
+      height: 22px;
+      padding: 0 5px;
+      margin: 0;
+      border-radius: var(--ag-cs-r-sm, 4px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      cursor: pointer;
+      flex-shrink: 0;
+      font-family: var(--font-sans, 'Google Sans Flex', 'Google Sans', 'Inter', 'Segoe UI', system-ui, sans-serif);
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1;
+      opacity: 0.74;
+      transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-head-toggle:hover:not(:disabled) {
+      opacity: 1;
+      background-color: var(--_sv, rgba(255, 255, 255, 0.06)) !important;
+      color: var(--foreground, #F2F2F5) !important;
+    }
+
+    #${POPOVER_ID} .ag-as-head-toggle.is-active {
+      opacity: 1;
+      background-color: var(--_ss, rgba(255, 255, 255, 0.08)) !important;
+      color: var(--foreground, #F2F2F5) !important;
+    }
+
+    #${POPOVER_ID} .ag-as-head-toggle:focus-visible {
+      outline: 1.5px solid var(--primary, #669DF6);
+      outline-offset: -1px;
+    }
+
+    #${POPOVER_ID} .ag-as-head-toggle:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+
     #${POPOVER_ID} .ag-as-live-btn {
       appearance: none;
       border: 0 !important;
@@ -1152,7 +1275,7 @@
 
     #${POPOVER_ID} .ag-as-table-head {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 54px 54px 24px;
+      grid-template-columns: minmax(0, 1fr) 54px 54px 46px;
       align-items: center;
       flex-shrink: 0;
       gap: 6px;
@@ -1166,7 +1289,7 @@
     }
 
     #${POPOVER_ID} .ag-as-table-head.is-reorderable {
-      grid-template-columns: 16px minmax(0, 1fr) 54px 54px 42px;
+      grid-template-columns: 16px minmax(0, 1fr) 54px 54px 66px;
       padding: 2px 14px 4px 8px;
     }
 
@@ -1202,7 +1325,7 @@
     #${POPOVER_ID} .ag-as-row {
       position: relative;
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 54px 54px 24px;
+      grid-template-columns: minmax(0, 1fr) 54px 54px 46px;
       align-items: center;
       gap: 6px;
       border-radius: var(--ag-cs-r-md, 6px);
@@ -1211,8 +1334,22 @@
     }
 
     #${POPOVER_ID} .ag-as-row.is-reorderable {
-      grid-template-columns: 16px minmax(0, 1fr) 54px 54px 42px;
+      grid-template-columns: 16px minmax(0, 1fr) 54px 54px 66px;
       padding: 6px 4px 6px 8px;
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-hidden-row {
+      opacity: 0.62;
+    }
+
+    #${POPOVER_ID} .ag-as-row.is-hidden-row:hover {
+      opacity: 1;
+    }
+
+    #${POPOVER_ID} .ag-as-drag-spacer {
+      width: 16px;
+      height: 22px;
+      flex-shrink: 0;
     }
 
     #${POPOVER_ID} .ag-as-row.is-active {
@@ -1504,6 +1641,79 @@
     #${POPOVER_ID} .ag-as-move-btn:disabled {
       opacity: 0.22;
       cursor: default;
+    }
+
+    #${POPOVER_ID} .ag-as-hide-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--muted-foreground, #8E91A1);
+      width: 22px;
+      height: 22px;
+      border-radius: var(--ag-cs-r-sm, 4px);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      flex-shrink: 0;
+      opacity: 0.45;
+      transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-hide-btn:focus-visible {
+      outline: 1.5px solid var(--primary, #669DF6);
+      outline-offset: -1px;
+    }
+
+    #${POPOVER_ID} .ag-as-row:hover .ag-as-hide-btn,
+    #${POPOVER_ID} .ag-as-row:focus-within .ag-as-hide-btn,
+    #${POPOVER_ID} .ag-as-hide-btn:focus-visible,
+    #${POPOVER_ID} .ag-as-hide-btn.is-unhide {
+      opacity: 0.85;
+    }
+
+    #${POPOVER_ID} .ag-as-hide-btn:hover:not(:disabled) {
+      opacity: 1 !important;
+      background: var(--_ss, rgba(255, 255, 255, 0.08));
+      color: var(--foreground, #F2F2F5);
+    }
+
+    #${POPOVER_ID} .ag-as-hide-btn:disabled {
+      opacity: 0.2;
+      cursor: default;
+    }
+
+    #${POPOVER_ID} .ag-as-hidden-sep {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 6px;
+      padding: 6px 4px 3px 10px;
+      border-top: 1px solid var(--border, rgba(218, 228, 255, 0.1));
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--muted-foreground, #8E91A1);
+      user-select: none;
+    }
+
+    #${POPOVER_ID} .ag-as-empty-link {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--primary, #669DF6);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      padding: 3px 6px;
+      margin-top: 4px;
+      border-radius: var(--ag-cs-r-sm, 4px);
+      transition: background-color 110ms ease;
+    }
+
+    #${POPOVER_ID} .ag-as-empty-link:hover {
+      background: var(--_sv, rgba(255, 255, 255, 0.06));
     }
 
     #${POPOVER_ID} .ag-as-edit-btn {
@@ -1913,7 +2123,7 @@
     const rect = anchor.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return;
     const margin = 8;
-    const popWidth = Math.min(356, Math.max(160, window.innerWidth - margin * 2));
+    const popWidth = Math.min(380, Math.max(160, window.innerWidth - margin * 2));
 
     if (collapsed) {
       const desiredLeft = rect.right + 8;
@@ -1936,6 +2146,7 @@
     cancelDrag({ skipDeferred: true });
     if (!state.popoverOpen) return;
     state.popoverOpen = false;
+    state.showHidden = false;
     state.editingAccountId = null;
     state.editingDraft = '';
     state.editingSessionId += 1;
@@ -1977,6 +2188,8 @@
         }
         state.accounts = Array.isArray(res.accounts) ? res.accounts : [];
         state.activeId = nextActiveId;
+        syncOrderMetaFromResponse(res);
+        if (!state.accounts.some((a) => a.hidden)) state.showHidden = false;
         state.loading = false;
         syncFromPulseShadowDom();
         updateFooterContent();
@@ -2012,8 +2225,10 @@
         }
         if (!reorderInFlight) {
           state.accounts = res.accounts;
+          syncOrderMetaFromResponse(res);
         }
         state.activeId = nextActiveId;
+        if (!state.accounts.some((a) => a.hidden)) state.showHidden = false;
         state.loading = false;
         syncFromPulseShadowDom();
         updateFooterContent();
@@ -2048,8 +2263,10 @@
           const nextActiveId = res.activeId || state.activeId;
           if (!reorderInFlight) {
             state.accounts = res.accounts;
+            syncOrderMetaFromResponse(res);
           }
           state.activeId = nextActiveId;
+          if (!state.accounts.some((a) => a.hidden)) state.showHidden = false;
           state.liveQuota = null;
           state.loading = false;
           syncFromPulseShadowDom();
@@ -2100,6 +2317,7 @@
       if (res && res.ok) {
         if (Array.isArray(res.accounts) && !reorderInFlight && !isDragActive()) {
           state.accounts = res.accounts;
+          syncOrderMetaFromResponse(res);
         } else if (Array.isArray(res.accounts)) {
           const updated = res.accounts.find((a) => a.id === accountId);
           if (updated) {
@@ -2147,6 +2365,7 @@
       if (res && res.ok) {
         if (Array.isArray(res.accounts)) {
           state.accounts = res.accounts;
+          syncOrderMetaFromResponse(res);
         }
         if (res.switchedId && res.switchedId !== state.activeId) {
           state.liveQuota = null;
@@ -2176,6 +2395,92 @@
         updateFooterContent();
         if (state.popoverOpen && !state.editingAccountId) renderPopover();
       }
+    }
+  }
+
+  async function handleToggleHidden(accountId, nextHidden) {
+    if (destroyed || state.isSwitching || state.editingAccountId) {
+      return { ok: false, error: 'İşlem şu an yapılamıyor' };
+    }
+    const targetAcc = state.accounts.find((a) => a.id === accountId);
+    if (!targetAcc) return { ok: false, error: 'Hesap bulunamadı' };
+    const desired = Boolean(nextHidden);
+    const prevHidden = Boolean(targetAcc.hidden);
+    if (prevHidden === desired) return { ok: true, unchanged: true };
+
+    cancelDrag({ skipDeferred: true });
+    const displayLabel = getDisplayLabel(targetAcc);
+    const prevShowHidden = state.showHidden;
+
+    state.accounts = state.accounts.map((a) => (a.id === accountId ? { ...a, hidden: desired } : a));
+    if (!desired && !state.accounts.some((a) => a.hidden)) {
+      state.showHidden = false;
+    }
+    if (state.popoverOpen && !state.editingAccountId) {
+      renderPopover();
+    }
+
+    try {
+      const res = await rpcCall('set-hidden', { accountId, hidden: desired });
+      if (destroyed) return { ok: false, error: 'UI destroyed' };
+      if (res && res.ok) {
+        if (Array.isArray(res.accounts) && !reorderInFlight && !isDragActive()) {
+          state.accounts = res.accounts;
+          syncOrderMetaFromResponse(res);
+        }
+        if (res.activeId) state.activeId = res.activeId;
+        if (!state.accounts.some((a) => a.hidden)) state.showHidden = false;
+        updateFooterContent();
+        if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
+          renderPopover();
+        }
+        showToast(desired ? `${displayLabel} gizlendi` : `${displayLabel} gösterildi`, 'info', 2200);
+        return res;
+      }
+      state.accounts = state.accounts.map((a) => (a.id === accountId ? { ...a, hidden: prevHidden } : a));
+      state.showHidden = prevShowHidden;
+      if (state.popoverOpen && !state.editingAccountId && !isDragActive()) renderPopover();
+      showToast(res?.error || 'Gizleme durumu kaydedilemedi', 'error', 3400);
+      return res || { ok: false, error: 'Gizleme durumu kaydedilemedi' };
+    } catch (err) {
+      if (destroyed) return { ok: false, error: 'UI destroyed' };
+      state.accounts = state.accounts.map((a) => (a.id === accountId ? { ...a, hidden: prevHidden } : a));
+      state.showHidden = prevShowHidden;
+      if (state.popoverOpen && !state.editingAccountId && !isDragActive()) renderPopover();
+      showToast(err?.message || 'Gizleme durumu kaydedilemedi', 'error', 3400);
+      return { ok: false, error: err?.message || 'Gizleme durumu kaydedilemedi' };
+    }
+  }
+
+  async function resetAccountOrder() {
+    if (destroyed || state.editingAccountId || state.isSwitching) {
+      return { ok: false, unchanged: true };
+    }
+    cancelDrag({ skipDeferred: true });
+    pendingReorderIds = null;
+    try {
+      const res = await rpcCall('reorder-accounts', { accountIds: [] });
+      if (destroyed) return { ok: false, error: 'UI destroyed' };
+      if (res && res.ok) {
+        state.hasCustomOrder = false;
+        if (Array.isArray(res.accounts)) {
+          state.accounts = res.accounts;
+          syncOrderMetaFromResponse(res);
+        }
+        if (res.activeId) state.activeId = res.activeId;
+        updateFooterContent();
+        if (state.popoverOpen && !state.editingAccountId) {
+          renderPopover();
+        }
+        showToast('Varsayılan kota sıralamasına dönüldü', 'info', 2200);
+        return res;
+      }
+      showToast(res?.error || 'Sıralama sıfırlanamadı', 'error', 3400);
+      return res || { ok: false, error: 'Sıralama sıfırlanamadı' };
+    } catch (err) {
+      if (destroyed) return { ok: false, error: 'UI destroyed' };
+      showToast(err?.message || 'Sıralama sıfırlanamadı', 'error', 3400);
+      return { ok: false, error: err?.message || 'Sıralama sıfırlanamadı' };
     }
   }
 
@@ -2234,8 +2539,10 @@
                 ? res.accounts
                 : buildReorderedAccounts(state.accounts, idsToSend);
               reorderRollbackAccounts = confirmedAccounts.slice();
+              reorderRollbackCustomOrder = typeof res.hasCustomOrder === 'boolean' ? res.hasCustomOrder : idsToSend.length > 0;
               if (!pendingReorderIds && !isDragActive()) {
                 state.accounts = confirmedAccounts;
+                syncOrderMetaFromResponse(res);
                 if (res.activeId) state.activeId = res.activeId;
                 updateFooterContent();
                 if (state.popoverOpen && !state.editingAccountId) {
@@ -2247,6 +2554,7 @@
               if (Array.isArray(reorderRollbackAccounts)) {
                 state.accounts = reorderRollbackAccounts.slice();
               }
+              state.hasCustomOrder = reorderRollbackCustomOrder;
               updateFooterContent();
               if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
                 renderPopover();
@@ -2261,6 +2569,7 @@
             if (Array.isArray(reorderRollbackAccounts)) {
               state.accounts = reorderRollbackAccounts.slice();
             }
+            state.hasCustomOrder = reorderRollbackCustomOrder;
             updateFooterContent();
             if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
               renderPopover();
@@ -2284,14 +2593,17 @@
     if (!Array.isArray(nextIds) || state.accounts.length < 2) {
       return Promise.resolve({ ok: false, error: 'Sıralanacak yeterli hesap yok' });
     }
-    const nextAccounts = buildReorderedAccounts(state.accounts, nextIds);
-    if (isSameAccountOrder(state.accounts, nextAccounts)) {
+    const baseAccounts = getDisplayAccounts();
+    const nextAccounts = buildReorderedAccounts(baseAccounts, nextIds);
+    if (state.hasCustomOrder && isSameAccountOrder(baseAccounts, nextAccounts)) {
       return Promise.resolve({ ok: true, unchanged: true, accounts: state.accounts });
     }
     if (!reorderInFlight) {
       reorderRollbackAccounts = state.accounts.slice();
+      reorderRollbackCustomOrder = state.hasCustomOrder;
     }
     state.accounts = nextAccounts;
+    state.hasCustomOrder = true;
     pendingReorderIds = nextAccounts.map((a) => a.id);
     deferredPushUpdate = null;
     if (state.popoverOpen && !state.editingAccountId && !isDragActive()) {
@@ -2301,32 +2613,38 @@
   }
 
   function moveAccountByDelta(accountId, delta, focusSpec) {
-    if (destroyed || state.editingAccountId || state.isSwitching || state.accounts.length < 2) {
+    if (destroyed || state.editingAccountId || state.isSwitching) {
       return Promise.resolve({ ok: false, unchanged: true });
     }
-    const idx = state.accounts.findIndex((a) => a.id === accountId);
+    const visible = getVisibleAccounts();
+    if (visible.length < 2) return Promise.resolve({ ok: false, unchanged: true });
+    const idx = visible.findIndex((a) => a.id === accountId);
     if (idx === -1) return Promise.resolve({ ok: false, unchanged: true });
     const step = Number(delta) || 0;
-    const targetIdx = Math.max(0, Math.min(state.accounts.length - 1, idx + step));
+    const targetIdx = Math.max(0, Math.min(visible.length - 1, idx + step));
     if (targetIdx === idx) return Promise.resolve({ ok: true, unchanged: true });
-    const ids = state.accounts.map((a) => a.id);
+    const ids = visible.map((a) => a.id);
     const [moved] = ids.splice(idx, 1);
     ids.splice(targetIdx, 0, moved);
-    return commitAccountOrder(ids, focusSpec);
+    const hiddenIds = getHiddenAccountsList().map((a) => a.id);
+    return commitAccountOrder([...ids, ...hiddenIds], focusSpec);
   }
 
   function moveAccountToEdge(accountId, toEnd, focusSpec) {
-    if (destroyed || state.editingAccountId || state.isSwitching || state.accounts.length < 2) {
+    if (destroyed || state.editingAccountId || state.isSwitching) {
       return Promise.resolve({ ok: false, unchanged: true });
     }
-    const idx = state.accounts.findIndex((a) => a.id === accountId);
+    const visible = getVisibleAccounts();
+    if (visible.length < 2) return Promise.resolve({ ok: false, unchanged: true });
+    const idx = visible.findIndex((a) => a.id === accountId);
     if (idx === -1) return Promise.resolve({ ok: false, unchanged: true });
-    const targetIdx = toEnd ? state.accounts.length - 1 : 0;
+    const targetIdx = toEnd ? visible.length - 1 : 0;
     if (targetIdx === idx) return Promise.resolve({ ok: true, unchanged: true });
-    const ids = state.accounts.map((a) => a.id);
+    const ids = visible.map((a) => a.id);
     const [moved] = ids.splice(idx, 1);
     ids.splice(targetIdx, 0, moved);
-    return commitAccountOrder(ids, focusSpec);
+    const hiddenIds = getHiddenAccountsList().map((a) => a.id);
+    return commitAccountOrder([...ids, ...hiddenIds], focusSpec);
   }
 
   function clearDropIndicators(listEl) {
@@ -2340,7 +2658,7 @@
 
   function updateDragDropTarget(clientY) {
     if (!dragState || !dragState.listEl) return;
-    const rows = Array.from(dragState.listEl.querySelectorAll('.ag-as-row'));
+    const rows = Array.from(dragState.listEl.querySelectorAll('.ag-as-row:not(.is-hidden-row)'));
     for (const r of rows) {
       r.classList.remove('is-drop-before', 'is-drop-after');
     }
@@ -2450,7 +2768,8 @@
     cleanupDragVisualsAndListeners();
 
     if (active && finalInsertIdx !== fromIdx && finalInsertIdx !== fromIdx + 1) {
-      const ids = state.accounts.map((a) => a.id);
+      const visible = getVisibleAccounts();
+      const ids = visible.map((a) => a.id);
       const currentFrom = ids.indexOf(accountId);
       if (currentFrom !== -1) {
         const [movedId] = ids.splice(currentFrom, 1);
@@ -2459,7 +2778,8 @@
           Math.min(ids.length, finalInsertIdx > currentFrom ? finalInsertIdx - 1 : finalInsertIdx)
         );
         ids.splice(destIdx, 0, movedId);
-        void commitAccountOrder(ids);
+        const hiddenIds = getHiddenAccountsList().map((a) => a.id);
+        void commitAccountOrder([...ids, ...hiddenIds]);
         return;
       }
     }
@@ -2480,11 +2800,12 @@
   }
 
   function startPointerDrag(e, accountId, rowEl, thresholdPx) {
-    if (destroyed || state.editingAccountId || state.isSwitching || state.accounts.length < 2 || dragState) {
+    const visible = getVisibleAccounts();
+    if (destroyed || state.editingAccountId || state.isSwitching || visible.length < 2 || dragState) {
       return;
     }
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const fromIdx = state.accounts.findIndex((a) => a.id === accountId);
+    const fromIdx = visible.findIndex((a) => a.id === accountId);
     if (fromIdx === -1) return;
     const listEl = popoverEl ? popoverEl.querySelector('.ag-as-list') : null;
     if (!listEl) return;
@@ -2522,6 +2843,7 @@
       return { kind: dir === 'down' ? 'move-down' : 'move-up', accountId };
     }
     if (active.classList.contains('ag-as-row-main')) return { kind: 'main', accountId };
+    if (active.classList.contains('ag-as-hide-btn')) return { kind: 'hide', accountId };
     if (active.classList.contains('ag-as-edit-btn')) return { kind: 'edit', accountId };
     return null;
   }
@@ -2552,6 +2874,8 @@
         targetRow.querySelector('.ag-as-drag-handle:not(:disabled)');
     } else if (focusSpec.kind === 'main') {
       targetEl = targetRow.querySelector('.ag-as-row-main');
+    } else if (focusSpec.kind === 'hide') {
+      targetEl = targetRow.querySelector('.ag-as-hide-btn:not(:disabled)');
     } else if (focusSpec.kind === 'edit') {
       targetEl = targetRow.querySelector('.ag-as-edit-btn');
     }
@@ -2587,12 +2911,74 @@
 
     popoverEl.textContent = '';
 
+    const nowMs = Date.now();
+    const visibleAccounts = getVisibleAccounts(nowMs);
+    const hiddenAccounts = getHiddenAccountsList(nowMs);
+    if (hiddenAccounts.length === 0 && state.showHidden) {
+      state.showHidden = false;
+    }
+
     // Header
     const head = createEl('div', 'ag-as-pop-head');
     const title = createEl('span', 'ag-as-pop-title');
     title.textContent = 'Hesaplar';
 
     const headActions = createEl('div', 'ag-as-head-actions');
+
+    if (hiddenAccounts.length > 0) {
+      const hiddenToggleBtn = createEl(
+        'button',
+        `ag-as-head-toggle${state.showHidden ? ' is-active' : ''}`,
+        {
+          type: 'button',
+          'data-ag-as-action': 'toggle-hidden',
+          'aria-pressed': state.showHidden ? 'true' : 'false',
+          title: state.showHidden
+            ? 'Gizli hesapları kapat'
+            : `Gizli hesapları göster (${hiddenAccounts.length})`,
+          'aria-label': state.showHidden
+            ? 'Gizli hesapları kapat'
+            : `Gizli hesapları göster (${hiddenAccounts.length})`,
+        }
+      );
+      hiddenToggleBtn.appendChild(state.showHidden ? eyeIconSvg(11.5) : eyeOffIconSvg(11.5));
+      const hiddenCntSpan = createEl('span');
+      hiddenCntSpan.textContent = String(hiddenAccounts.length);
+      hiddenToggleBtn.appendChild(hiddenCntSpan);
+      hiddenToggleBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        state.showHidden = !state.showHidden;
+        renderPopover();
+        if (state.showHidden && popoverEl) {
+          const sep = popoverEl.querySelector('.ag-as-hidden-sep');
+          if (sep && typeof sep.scrollIntoView === 'function') {
+            sep.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      });
+      headActions.appendChild(hiddenToggleBtn);
+    }
+
+    if (state.hasCustomOrder && state.accounts.length > 1) {
+      const resetOrderBtn = createEl('button', 'ag-as-head-toggle', {
+        type: 'button',
+        'data-ag-as-action': 'reset-order',
+        title: 'Varsayılan kota sıralamasına dön (5h ↓ · 7d ↓)',
+        'aria-label': 'Varsayılan kota sıralamasına dön',
+      });
+      if (state.isSwitching || state.editingAccountId) resetOrderBtn.disabled = true;
+      resetOrderBtn.appendChild(sortIconSvg(11));
+      const resetTxt = createEl('span');
+      resetTxt.textContent = 'Oto';
+      resetOrderBtn.appendChild(resetTxt);
+      resetOrderBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void resetAccountOrder();
+      });
+      headActions.appendChild(resetOrderBtn);
+    }
 
     const liveRefreshBtn = createEl('button', `ag-as-live-btn${state.isLiveRefreshing ? ' is-spinning' : ''}`, {
       type: 'button',
@@ -2631,10 +3017,11 @@
     head.appendChild(headActions);
     popoverEl.appendChild(head);
 
-    const canReorder = state.accounts.length > 1;
+    const canReorder = visibleAccounts.length > 1;
+    const hasAnyShownRows = visibleAccounts.length > 0 || (state.showHidden && hiddenAccounts.length > 0);
 
     // Table Column Header (Option #6: Hesap | 5h | 7d)
-    if (state.accounts.length) {
+    if (hasAnyShownRows) {
       const tableHead = createEl('div', `ag-as-table-head${canReorder ? ' is-reorderable' : ''}`);
       if (canReorder) {
         const colDrag = createEl('span', '', { 'aria-hidden': 'true' });
@@ -2656,260 +3043,315 @@
 
     // Accounts List
     const listEl = createEl('div', 'ag-as-list');
+    let inputToFocus = null;
+
+    const buildAccountRow = (acc, idx, totalCount, isHiddenRow) => {
+      const isAct = isAccountActive(acc);
+      const isEditing = state.editingAccountId === acc.id;
+      const displayLabel = getDisplayLabel(acc);
+      const rowReorderable = canReorder && !isHiddenRow;
+      const row = createEl(
+        'div',
+        `ag-as-row${canReorder ? ' is-reorderable' : ''}${isAct ? ' is-active' : ''}${acc.disabled ? ' is-disabled' : ''}${isHiddenRow ? ' is-hidden-row' : ''}`,
+        { 'data-account-id': acc.id, 'data-account-index': String(idx) }
+      );
+
+      if (rowReorderable) {
+        const dragHandle = createEl('button', 'ag-as-drag-handle', {
+          type: 'button',
+          'data-ag-as-action': 'drag-handle',
+          title: 'Sıralamak için sürükle (↑/↓ ok tuşları)',
+          'aria-label': `${displayLabel} hesabını sırala (Yukarı/Aşağı ok tuşları)`,
+        });
+        if (state.editingAccountId || state.isSwitching) {
+          dragHandle.disabled = true;
+        }
+        dragHandle.appendChild(gripIconSvg(12));
+        dragHandle.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        });
+        dragHandle.addEventListener('pointerdown', (e) => {
+          if (state.editingAccountId || state.isSwitching) return;
+          e.stopPropagation();
+          startPointerDrag(e, acc.id, row, 3);
+        });
+        dragHandle.addEventListener('keydown', (e) => {
+          if (state.editingAccountId || state.isSwitching) return;
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountByDelta(acc.id, -1, { kind: 'handle', accountId: acc.id });
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountByDelta(acc.id, 1, { kind: 'handle', accountId: acc.id });
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountToEdge(acc.id, false, { kind: 'handle', accountId: acc.id });
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountToEdge(acc.id, true, { kind: 'handle', accountId: acc.id });
+          }
+        });
+        row.appendChild(dragHandle);
+      } else if (canReorder) {
+        row.appendChild(createEl('span', 'ag-as-drag-spacer', { 'aria-hidden': 'true' }));
+      }
+
+      const main = createEl('div', 'ag-as-row-main', {
+        role: 'button',
+        tabindex: acc.disabled ? '-1' : '0',
+        'aria-disabled': acc.disabled ? 'true' : 'false',
+      });
+
+      // Col 1: Account label + tier badge
+      const nameCell = createEl('div', 'ag-as-cell-name');
+      if (isEditing) {
+        let cancelledByEscape = false;
+        const myEditSession = state.editingSessionId;
+        const input = createEl('input', 'ag-as-label-input', {
+          type: 'text',
+          maxlength: '40',
+          placeholder: acc.defaultLabel || 'Hesap',
+          'aria-label': 'Hesap etiketi',
+        });
+        input.value = state.editingDraft;
+        input.addEventListener('click', (e) => e.stopPropagation());
+        input.addEventListener('pointerdown', (e) => e.stopPropagation());
+        input.addEventListener('input', () => {
+          state.editingDraft = input.value;
+        });
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            commitLabelEdit(acc.id, input.value, myEditSession);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelledByEscape = true;
+            cancelLabelEdit();
+          }
+        });
+        input.addEventListener('blur', () => {
+          if (cancelledByEscape || !input.isConnected) return;
+          setTimeout(() => {
+            if (
+              !destroyed &&
+              !cancelledByEscape &&
+              state.editingAccountId === acc.id &&
+              state.editingSessionId === myEditSession
+            ) {
+              commitLabelEdit(acc.id, input.value, myEditSession);
+            }
+          }, 120);
+        });
+        nameCell.appendChild(input);
+        inputToFocus = input;
+      } else {
+        const lbl = createEl('span', 'ag-as-row-label');
+        lbl.textContent = displayLabel;
+        nameCell.appendChild(lbl);
+
+        const tierText = formatTier(acc.tier);
+        if (tierText) {
+          const tierBadge = createEl('span', 'ag-as-tier-badge');
+          tierBadge.textContent = tierText;
+          nameCell.appendChild(tierBadge);
+        }
+
+        if (acc.disabled) {
+          const disBadge = createEl('span', 'ag-as-tier-badge');
+          disBadge.textContent = 'Pasif';
+          nameCell.appendChild(disBadge);
+        }
+      }
+      main.appendChild(nameCell);
+
+      // Col 2: 5h % + reset
+      const eff = getEffectiveQuota(acc, nowMs);
+      const q5Cell = createEl('div', 'ag-as-cell-q');
+      const q5Pct = createEl('div', 'ag-as-cell-pct');
+      q5Pct.textContent = formatQuotaPct(eff.quota5h);
+      const q5Reset = createEl('div', 'ag-as-cell-reset');
+      q5Reset.textContent = formatResetTime(eff.reset5h, nowMs) || '—';
+      q5Cell.appendChild(q5Pct);
+      q5Cell.appendChild(q5Reset);
+      main.appendChild(q5Cell);
+
+      // Col 3: 7d % + reset
+      const q7Cell = createEl('div', 'ag-as-cell-q');
+      const q7Pct = createEl('div', 'ag-as-cell-pct');
+      q7Pct.textContent = formatQuotaPct(eff.quotaWeekly);
+      const q7Reset = createEl('div', 'ag-as-cell-reset');
+      q7Reset.textContent = formatResetTime(eff.resetWeekly, nowMs) || '—';
+      q7Cell.appendChild(q7Pct);
+      q7Cell.appendChild(q7Reset);
+      main.appendChild(q7Cell);
+
+      if (rowReorderable && !isEditing) {
+        main.addEventListener('pointerdown', (e) => {
+          if (state.editingAccountId || state.isSwitching) return;
+          startPointerDrag(e, acc.id, row, 6);
+        });
+      }
+
+      main.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (Date.now() < suppressRowClickUntil || isDragActive()) return;
+        if (state.editingAccountId === acc.id) return;
+        handleSwitchAccount(acc);
+      });
+      main.addEventListener('keydown', (e) => {
+        if (e.defaultPrevented || state.editingAccountId === acc.id) return;
+        if (rowReorderable && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          void moveAccountByDelta(acc.id, -1, { kind: 'main', accountId: acc.id });
+          return;
+        }
+        if (rowReorderable && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          void moveAccountByDelta(acc.id, 1, { kind: 'main', accountId: acc.id });
+          return;
+        }
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSwitchAccount(acc);
+        }
+      });
+
+      row.appendChild(main);
+
+      if (!isEditing) {
+        const actionsWrap = createEl('div', 'ag-as-row-actions');
+
+        if (rowReorderable) {
+          const moveGroup = createEl('div', 'ag-as-move-group');
+
+          const upBtn = createEl('button', 'ag-as-move-btn', {
+            type: 'button',
+            'data-dir': 'up',
+            'data-ag-as-action': 'move-up',
+            title: 'Yukarı taşı',
+            'aria-label': `${displayLabel} hesabını yukarı taşı`,
+          });
+          if (idx === 0 || state.isSwitching || state.editingAccountId) upBtn.disabled = true;
+          upBtn.appendChild(chevronUpSvg(9.5));
+          upBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+          upBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountByDelta(acc.id, -1, { kind: 'move-up', accountId: acc.id });
+          });
+
+          const downBtn = createEl('button', 'ag-as-move-btn', {
+            type: 'button',
+            'data-dir': 'down',
+            'data-ag-as-action': 'move-down',
+            title: 'Aşağı taşı',
+            'aria-label': `${displayLabel} hesabını aşağı taşı`,
+          });
+          if (idx === totalCount - 1 || state.isSwitching || state.editingAccountId) downBtn.disabled = true;
+          downBtn.appendChild(chevronDownSvg(9.5));
+          downBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+          downBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void moveAccountByDelta(acc.id, 1, { kind: 'move-down', accountId: acc.id });
+          });
+
+          moveGroup.appendChild(upBtn);
+          moveGroup.appendChild(downBtn);
+          actionsWrap.appendChild(moveGroup);
+        }
+
+        const hideBtn = createEl('button', `ag-as-hide-btn${isHiddenRow ? ' is-unhide' : ''}`, {
+          type: 'button',
+          'data-ag-as-action': isHiddenRow ? 'unhide-account' : 'hide-account',
+          title: isHiddenRow ? 'Hesabı tekrar göster' : 'Hesabı gizle',
+          'aria-label': isHiddenRow ? `${displayLabel} hesabını tekrar göster` : `${displayLabel} hesabını gizle`,
+        });
+        if (state.isSwitching || state.editingAccountId) hideBtn.disabled = true;
+        hideBtn.appendChild(isHiddenRow ? eyeIconSvg(12) : eyeOffIconSvg(12));
+        hideBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+        hideBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void handleToggleHidden(acc.id, !isHiddenRow);
+        });
+        actionsWrap.appendChild(hideBtn);
+
+        const editBtn = createEl('button', 'ag-as-edit-btn', {
+          type: 'button',
+          title: 'Etiketi düzenle',
+          'aria-label': 'Etiketi düzenle',
+        });
+        editBtn.appendChild(editIconSvg(12));
+        editBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+        editBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelDrag({ skipDeferred: true });
+          state.editingAccountId = acc.id;
+          state.editingDraft = acc.hasCustomLabel ? (acc.label || '') : '';
+          state.editingSessionId += 1;
+          renderPopover();
+        });
+        actionsWrap.appendChild(editBtn);
+
+        row.appendChild(actionsWrap);
+      }
+
+      return row;
+    };
+
     if (!state.accounts.length) {
       const empty = createEl('div', 'ag-as-empty');
       empty.textContent = state.loading ? 'Hesaplar yükleniyor...' : 'Kayıtlı hesap bulunamadı';
       listEl.appendChild(empty);
     } else {
-      let inputToFocus = null;
-      const totalCount = state.accounts.length;
-      for (let idx = 0; idx < totalCount; idx += 1) {
-        const acc = state.accounts[idx];
-        const isAct = isAccountActive(acc);
-        const isEditing = state.editingAccountId === acc.id;
-        const displayLabel = getDisplayLabel(acc);
-        const row = createEl(
-          'div',
-          `ag-as-row${canReorder ? ' is-reorderable' : ''}${isAct ? ' is-active' : ''}${acc.disabled ? ' is-disabled' : ''}`,
-          { 'data-account-id': acc.id, 'data-account-index': String(idx) }
-        );
-
-        if (canReorder) {
-          const dragHandle = createEl('button', 'ag-as-drag-handle', {
+      if (visibleAccounts.length === 0) {
+        const empty = createEl('div', 'ag-as-empty');
+        const emptyText = createEl('div');
+        emptyText.textContent = 'Tüm hesaplar gizli';
+        empty.appendChild(emptyText);
+        if (!state.showHidden && hiddenAccounts.length > 0) {
+          const revealBtn = createEl('button', 'ag-as-empty-link', {
             type: 'button',
-            'data-ag-as-action': 'drag-handle',
-            title: 'Sıralamak için sürükle (↑/↓ ok tuşları)',
-            'aria-label': `${displayLabel} hesabını sırala (Yukarı/Aşağı ok tuşları)`,
+            'data-ag-as-action': 'reveal-hidden-empty',
           });
-          if (state.editingAccountId || state.isSwitching) {
-            dragHandle.disabled = true;
-          }
-          dragHandle.appendChild(gripIconSvg(12));
-          dragHandle.addEventListener('click', (e) => {
+          revealBtn.textContent = `Gizli hesapları göster (${hiddenAccounts.length})`;
+          revealBtn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
-          });
-          dragHandle.addEventListener('pointerdown', (e) => {
-            if (state.editingAccountId || state.isSwitching) return;
-            e.stopPropagation();
-            startPointerDrag(e, acc.id, row, 3);
-          });
-          dragHandle.addEventListener('keydown', (e) => {
-            if (state.editingAccountId || state.isSwitching) return;
-            if (e.key === 'ArrowUp') {
-              e.preventDefault();
-              e.stopPropagation();
-              void moveAccountByDelta(acc.id, -1, { kind: 'handle', accountId: acc.id });
-            } else if (e.key === 'ArrowDown') {
-              e.preventDefault();
-              e.stopPropagation();
-              void moveAccountByDelta(acc.id, 1, { kind: 'handle', accountId: acc.id });
-            } else if (e.key === 'Home') {
-              e.preventDefault();
-              e.stopPropagation();
-              void moveAccountToEdge(acc.id, false, { kind: 'handle', accountId: acc.id });
-            } else if (e.key === 'End') {
-              e.preventDefault();
-              e.stopPropagation();
-              void moveAccountToEdge(acc.id, true, { kind: 'handle', accountId: acc.id });
-            }
-          });
-          row.appendChild(dragHandle);
-        }
-
-        const main = createEl('div', 'ag-as-row-main', {
-          role: 'button',
-          tabindex: acc.disabled ? '-1' : '0',
-          'aria-disabled': acc.disabled ? 'true' : 'false',
-        });
-
-        // Col 1: Account label + tier badge
-        const nameCell = createEl('div', 'ag-as-cell-name');
-        if (isEditing) {
-          let cancelledByEscape = false;
-          const myEditSession = state.editingSessionId;
-          const input = createEl('input', 'ag-as-label-input', {
-            type: 'text',
-            maxlength: '40',
-            placeholder: acc.defaultLabel || 'Hesap',
-            'aria-label': 'Hesap etiketi',
-          });
-          input.value = state.editingDraft;
-          input.addEventListener('click', (e) => e.stopPropagation());
-          input.addEventListener('pointerdown', (e) => e.stopPropagation());
-          input.addEventListener('input', () => {
-            state.editingDraft = input.value;
-          });
-          input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              e.stopPropagation();
-              commitLabelEdit(acc.id, input.value, myEditSession);
-            } else if (e.key === 'Escape') {
-              e.preventDefault();
-              e.stopPropagation();
-              cancelledByEscape = true;
-              cancelLabelEdit();
-            }
-          });
-          input.addEventListener('blur', () => {
-            if (cancelledByEscape || !input.isConnected) return;
-            setTimeout(() => {
-              if (
-                !destroyed &&
-                !cancelledByEscape &&
-                state.editingAccountId === acc.id &&
-                state.editingSessionId === myEditSession
-              ) {
-                commitLabelEdit(acc.id, input.value, myEditSession);
-              }
-            }, 120);
-          });
-          nameCell.appendChild(input);
-          inputToFocus = input;
-        } else {
-          const lbl = createEl('span', 'ag-as-row-label');
-          lbl.textContent = displayLabel;
-          nameCell.appendChild(lbl);
-
-          const tierText = formatTier(acc.tier);
-          if (tierText) {
-            const tierBadge = createEl('span', 'ag-as-tier-badge');
-            tierBadge.textContent = tierText;
-            nameCell.appendChild(tierBadge);
-          }
-
-          if (acc.disabled) {
-            const disBadge = createEl('span', 'ag-as-tier-badge');
-            disBadge.textContent = 'Pasif';
-            nameCell.appendChild(disBadge);
-          }
-        }
-        main.appendChild(nameCell);
-
-        // Col 2: 5h % + reset
-        const eff = getEffectiveQuota(acc);
-        const q5Cell = createEl('div', 'ag-as-cell-q');
-        const q5Pct = createEl('div', 'ag-as-cell-pct');
-        q5Pct.textContent = formatQuotaPct(eff.quota5h);
-        const q5Reset = createEl('div', 'ag-as-cell-reset');
-        q5Reset.textContent = formatResetTime(eff.reset5h) || '—';
-        q5Cell.appendChild(q5Pct);
-        q5Cell.appendChild(q5Reset);
-        main.appendChild(q5Cell);
-
-        // Col 3: 7d % + reset
-        const q7Cell = createEl('div', 'ag-as-cell-q');
-        const q7Pct = createEl('div', 'ag-as-cell-pct');
-        q7Pct.textContent = formatQuotaPct(eff.quotaWeekly);
-        const q7Reset = createEl('div', 'ag-as-cell-reset');
-        q7Reset.textContent = formatResetTime(eff.resetWeekly) || '—';
-        q7Cell.appendChild(q7Pct);
-        q7Cell.appendChild(q7Reset);
-        main.appendChild(q7Cell);
-
-        if (canReorder && !isEditing) {
-          main.addEventListener('pointerdown', (e) => {
-            if (state.editingAccountId || state.isSwitching) return;
-            startPointerDrag(e, acc.id, row, 6);
-          });
-        }
-
-        main.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (Date.now() < suppressRowClickUntil || isDragActive()) return;
-          if (state.editingAccountId === acc.id) return;
-          handleSwitchAccount(acc);
-        });
-        main.addEventListener('keydown', (e) => {
-          if (e.defaultPrevented || state.editingAccountId === acc.id) return;
-          if (canReorder && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowUp') {
-            e.preventDefault();
-            e.stopPropagation();
-            void moveAccountByDelta(acc.id, -1, { kind: 'main', accountId: acc.id });
-            return;
-          }
-          if (canReorder && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowDown') {
-            e.preventDefault();
-            e.stopPropagation();
-            void moveAccountByDelta(acc.id, 1, { kind: 'main', accountId: acc.id });
-            return;
-          }
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            e.stopPropagation();
-            handleSwitchAccount(acc);
-          }
-        });
-
-        row.appendChild(main);
-
-        if (!isEditing) {
-          const editBtn = createEl('button', 'ag-as-edit-btn', {
-            type: 'button',
-            title: 'Etiketi düzenle',
-            'aria-label': 'Etiketi düzenle',
-          });
-          editBtn.appendChild(editIconSvg(12));
-          editBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
-          editBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            cancelDrag({ skipDeferred: true });
-            state.editingAccountId = acc.id;
-            state.editingDraft = acc.hasCustomLabel ? (acc.label || '') : '';
-            state.editingSessionId += 1;
+            state.showHidden = true;
             renderPopover();
           });
-
-          if (canReorder) {
-            const actionsWrap = createEl('div', 'ag-as-row-actions');
-            const moveGroup = createEl('div', 'ag-as-move-group');
-
-            const upBtn = createEl('button', 'ag-as-move-btn', {
-              type: 'button',
-              'data-dir': 'up',
-              'data-ag-as-action': 'move-up',
-              title: 'Yukarı taşı',
-              'aria-label': `${displayLabel} hesabını yukarı taşı`,
-            });
-            if (idx === 0 || state.isSwitching || state.editingAccountId) upBtn.disabled = true;
-            upBtn.appendChild(chevronUpSvg(9.5));
-            upBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
-            upBtn.addEventListener('click', (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              void moveAccountByDelta(acc.id, -1, { kind: 'move-up', accountId: acc.id });
-            });
-
-            const downBtn = createEl('button', 'ag-as-move-btn', {
-              type: 'button',
-              'data-dir': 'down',
-              'data-ag-as-action': 'move-down',
-              title: 'Aşağı taşı',
-              'aria-label': `${displayLabel} hesabını aşağı taşı`,
-            });
-            if (idx === totalCount - 1 || state.isSwitching || state.editingAccountId) downBtn.disabled = true;
-            downBtn.appendChild(chevronDownSvg(9.5));
-            downBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
-            downBtn.addEventListener('click', (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              void moveAccountByDelta(acc.id, 1, { kind: 'move-down', accountId: acc.id });
-            });
-
-            moveGroup.appendChild(upBtn);
-            moveGroup.appendChild(downBtn);
-            actionsWrap.appendChild(moveGroup);
-            actionsWrap.appendChild(editBtn);
-            row.appendChild(actionsWrap);
-          } else {
-            row.appendChild(editBtn);
-          }
+          empty.appendChild(revealBtn);
         }
+        listEl.appendChild(empty);
+      } else {
+        for (let idx = 0; idx < visibleAccounts.length; idx += 1) {
+          listEl.appendChild(buildAccountRow(visibleAccounts[idx], idx, visibleAccounts.length, false));
+        }
+      }
 
-        listEl.appendChild(row);
+      if (state.showHidden && hiddenAccounts.length > 0) {
+        const sep = createEl('div', 'ag-as-hidden-sep');
+        const sepLbl = createEl('span');
+        sepLbl.textContent = `Gizli hesaplar (${hiddenAccounts.length})`;
+        sep.appendChild(sepLbl);
+        listEl.appendChild(sep);
+        for (let idx = 0; idx < hiddenAccounts.length; idx += 1) {
+          listEl.appendChild(buildAccountRow(hiddenAccounts[idx], idx, hiddenAccounts.length, true));
+        }
       }
 
       if (inputToFocus) {
@@ -2988,9 +3430,9 @@
             ? document.activeElement
             : null;
       if (!targetNode) return;
-      const row = targetNode.closest ? targetNode.closest('.ag-as-row') : null;
+      const row = targetNode.closest ? targetNode.closest('.ag-as-row:not(.is-hidden-row)') : null;
       const accountId = row ? row.getAttribute('data-account-id') : null;
-      if (!accountId) return;
+      if (!accountId || getVisibleAccounts().length < 2) return;
       e.preventDefault();
       e.stopPropagation();
       if (typeof e.stopImmediatePropagation === 'function') {
@@ -3000,9 +3442,11 @@
         ? 'handle'
         : targetNode.closest('.ag-as-row-main')
           ? 'main'
-          : targetNode.closest('.ag-as-edit-btn')
-            ? 'edit'
-            : 'main';
+          : targetNode.closest('.ag-as-hide-btn')
+            ? 'hide'
+            : targetNode.closest('.ag-as-edit-btn')
+              ? 'edit'
+              : 'main';
       const delta = e.key === 'ArrowUp' ? -1 : 1;
       void moveAccountByDelta(accountId, delta, { kind: focusKind, accountId });
     }
@@ -3159,13 +3603,23 @@
     refresh: () => refreshAccounts({ silent: true }),
     refreshLive: () => handleRefreshLive(),
     reorderAccounts: (accountIds) => commitAccountOrder(accountIds),
+    resetOrder: () => resetAccountOrder(),
     moveAccount: (accountId, delta) => moveAccountByDelta(accountId, delta),
+    setAccountHidden: (accountId, hidden) => handleToggleHidden(accountId, hidden),
+    setShowHidden: (show) => {
+      state.showHidden = Boolean(show);
+      if (state.popoverOpen && !state.editingAccountId) renderPopover();
+    },
     openPopover,
     closePopover,
     getState: () => ({
       activeId: state.activeId,
       accountCount: state.accounts.length,
-      accountIds: state.accounts.map((a) => a.id),
+      visibleCount: getVisibleAccounts().length,
+      hiddenCount: getHiddenAccountsList().length,
+      accountIds: getDisplayAccounts().map((a) => a.id),
+      hasCustomOrder: state.hasCustomOrder,
+      showHidden: state.showHidden,
       popoverOpen: state.popoverOpen,
       isSwitching: state.isSwitching,
       isLiveRefreshing: state.isLiveRefreshing,

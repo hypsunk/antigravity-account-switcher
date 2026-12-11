@@ -9,7 +9,7 @@
 [**Türkçe**](./README.md) · [**English**](./README.en.md)
 
 <p>
-  <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Version-1.1.0-0f172a?style=flat-square" alt="Version 1.1.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-1e293b?style=flat-square" alt="Platform Windows" />
   <img src="https://img.shields.io/badge/Node.js-v22%2B%20(Zero%20Deps)-2563eb?style=flat-square" alt="Zero Dependencies" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3186ff?style=flat-square" alt="License: MIT" /></a>
@@ -29,6 +29,8 @@
 
 - **100% Boxless Unified Micro-Footer:** Integrates flush at the bottom of Antigravity's left sidebar alongside the native `Settings` button (`[Account Label] | [5h % · 7d %] | [⚙ Settings]`), with zero borders, zero cards, and zero green status dots.
 - **Aligned Micro-Table (`Hesap | 5h | 7d`):** Clean tabular layout displaying both `5h` and `7d` remaining quota percentages and untruncated reset countdowns (`3h 39m`, `6d 21h`).
+- **Smart Default Quota Sorting (`5h ↓ → 7d ↓`) & Manual Reorder:** By default, accounts with full (`100%`) `5h` quota are ranked first, breaking ties by highest weekly (`7d`) quota. You can still drag-and-drop or move rows manually and return to automatic quota sorting anytime via the header `Oto` button.
+- **Hide & Unhide Accounts:** Hide unused accounts from the main popover list via the per-row eye icon, and reveal or restore hidden accounts anytime from the header hidden counter toggle.
 - **Privacy-First Custom Labels (`✎`):** Email addresses are never exposed in the UI. Defaults to the email prefix (e.g., `alice.dev` for `alice.dev@example.com`), and any account can be renamed inline via `✎` (`Enter` saves, `Escape` cancels, empty restores default).
 - **100% Native Switching (Cockpit Tools Not Required to Run):** Reads `antigravity_accounts.sqlite` and `AES-256-GCM` encrypted `accounts/*.json` envelopes from `%USERPROFILE%\.cockpit_tools` using built-in `node:sqlite` and `node:crypto`, and performs native Windows switching even while Cockpit Tools is closed.
 - **Zero-Disk-Write Live Memory Quota Sync:** When [Obsidian Prism](https://github.com/RMvdesi/obsidian-prism) (GravityPrism) is installed, mirrors live `5h` and `7d` quotas directly from its in-memory stream (`__agPulseExternalBridge` and `#five-balance` / `#week-balance` Shadow DOM) without writing or polling snapshot files on disk.
@@ -95,7 +97,7 @@ git clone https://github.com/hypsunk/antigravity-account-switcher.git "$env:USER
 ## Updating
 
 > [!NOTE]
-> Custom account labels are stored **outside** the plugin folder at `%USERPROFILE%\.gemini\config\antigravity-account-switcher-labels.json`, so your labels are preserved across updates.
+> Custom labels (`antigravity-account-switcher-labels.json`), manual ordering (`antigravity-account-switcher-order.json`), and hidden accounts (`antigravity-account-switcher-hidden.json`) are stored **outside** the plugin folder under `%USERPROFILE%\.gemini\config\`, so your preferences are preserved across updates.
 
 ### Option 1: Git Clone (Recommended)
 
