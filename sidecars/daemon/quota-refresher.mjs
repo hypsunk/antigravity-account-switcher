@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   atomicWriteFile,
+  extractTierFromLoadCodeAssist,
+  getVerifiedTiers,
   invalidateCredentialCache,
   isSafeAccountId,
   listAccounts,
@@ -10,6 +12,7 @@ import {
   readSqliteSummaries,
   redactSecrets,
   resolvePaths,
+  setVerifiedTier,
   sha256Hex,
   writeAccountRecord,
 } from './cockpit-store.mjs';
@@ -33,8 +36,11 @@ const DEFAULT_CONCURRENCY = 1;
 const DEFAULT_FETCH_TIMEOUT_MS = 15000;
 const DEFAULT_CACHE_TTL_MS = 60000;
 const DEFAULT_INTER_ACCOUNT_DELAY_MS = 150;
+const DEFAULT_TIER_TTL_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_UNRESOLVED_TIER_TTL_MS = 60 * 60 * 1000;
 
 let liveRefreshInFlight = null;
+let tierSyncInFlight = null;
 let cachedClientProfile = null;
 
 function defaultSleep(ms) {
@@ -287,6 +293,111 @@ async function ensureFreshAccessToken(safeId, initialAccount, opts = {}, forceRe
   }
 }
 
+async function fetchLoadCodeAssistWithRetry(safeId, initialAccount, profile, opts = {}) {
+  let account = initialAccount;
+  let didForceRefresh = false;
+
+  const callOnce = async (forceRefresh) => {
+    const auth = await ensureFreshAccessToken(safeId, account, opts, forceRefresh);
+    account = auth.account;
+    if (auth.tokenRefreshed) didForceRefresh = true;
+
+    const preferredProjectId = validCloudCodeProjectId(
+      account.token?.project_id || account.quota?.project_id
+    );
+    const initialIsGcpTos = Boolean(account.token?.is_gcp_tos ?? account.quota?.is_gcp_tos);
+    const lcaBaseUrl = resolveCloudCodeBaseUrl({
+      isGcpTos: initialIsGcpTos,
+      preferredProjectId,
+    });
+
+    const lcaRes = await postCloudCodeSingle(
+      lcaBaseUrl,
+      'v1internal:loadCodeAssist',
+      buildLoadCodeAssistPayload(profile, preferredProjectId),
+      {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': profile.loadCodeAssistUserAgent,
+        'x-goog-api-client': profile.xGoogApiClient,
+        Accept: '*/*',
+        'Accept-Encoding': 'gzip, deflate, br',
+      },
+      opts
+    );
+
+    if (lcaRes.status === 401) {
+      const err = new Error('UNAUTHORIZED');
+      err.code = 'UNAUTHORIZED';
+      throw err;
+    }
+    if (lcaRes.status === 429) {
+      return { rateLimited: true, account, accessToken: auth.accessToken };
+    }
+
+    const setup = lcaRes.ok && lcaRes.data && typeof lcaRes.data === 'object' ? lcaRes.data : null;
+    const rawRespProject =
+      typeof setup?.cloudaicompanionProject === 'string'
+        ? setup.cloudaicompanionProject
+        : setup?.cloudaicompanionProject?.id;
+    const effectiveProjectId = validCloudCodeProjectId(rawRespProject) || preferredProjectId;
+    const tierInfo = extractTierFromLoadCodeAssist(setup);
+    const resolvedIsGcpTos =
+      typeof setup?.gcpManaged === 'boolean' ? setup.gcpManaged : initialIsGcpTos;
+
+    return {
+      rateLimited: false,
+      account,
+      accessToken: auth.accessToken,
+      lcaRes,
+      setup,
+      effectiveProjectId,
+      resolvedIsGcpTos,
+      tierInfo,
+    };
+  };
+
+  try {
+    return await callOnce(false);
+  } catch (err) {
+    if (err?.code === 'UNAUTHORIZED' && !didForceRefresh) {
+      return callOnce(true);
+    }
+    throw err;
+  }
+}
+
+function persistLoadCodeAssistTier(safeId, setup, tierInfo, opts = {}) {
+  if (!setup || typeof setup !== 'object') return false;
+  const nowMs = typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now();
+  const hasIneligible = Array.isArray(setup.ineligibleTiers) && setup.ineligibleTiers.length > 0;
+  try {
+    setVerifiedTier(
+      safeId,
+      tierInfo
+        ? {
+            tier: tierInfo.tier,
+            tierId: tierInfo.tierId,
+            tierName: tierInfo.tierName,
+            source: 'loadCodeAssist',
+            ineligible: false,
+            updatedAtMs: nowMs,
+            checkedAtMs: nowMs,
+          }
+        : {
+            tier: null,
+            source: 'loadCodeAssist',
+            ineligible: hasIneligible,
+            checkedAtMs: nowMs,
+          },
+      { ...opts, nowMs }
+    );
+    return Boolean(tierInfo?.tier);
+  } catch {
+    return false;
+  }
+}
+
 export async function refreshAccountQuota(accountId, opts = {}) {
   const safeId = String(accountId ?? '').trim();
   if (!isSafeAccountId(safeId)) {
@@ -376,13 +487,18 @@ export async function refreshAccountQuota(accountId, opts = {}) {
         ? setup.cloudaicompanionProject
         : setup?.cloudaicompanionProject?.id;
     const effectiveProjectId = validCloudCodeProjectId(rawRespProject) || preferredProjectId;
+    const tierInfo = extractTierFromLoadCodeAssist(setup);
     const subscriptionTier =
-      setup?.paidTier?.id ||
-      setup?.currentTier?.id ||
+      tierInfo?.tierId ||
+      tierInfo?.tier ||
       account.quota?.subscription_tier ||
       null;
     const resolvedIsGcpTos =
       typeof setup?.gcpManaged === 'boolean' ? setup.gcpManaged : initialIsGcpTos;
+
+    if (setup) {
+      persistLoadCodeAssistTier(safeId, setup, tierInfo, opts);
+    }
 
     const quotaBaseUrl = resolveCloudCodeBaseUrl({
       isGcpTos: resolvedIsGcpTos,
@@ -426,7 +542,7 @@ export async function refreshAccountQuota(accountId, opts = {}) {
         : null;
 
     // Step 3: retrieveUserQuotaSummary (sequential; skip guaranteed 403 on free-tier when models already succeeded)
-    const isFreeTier = /^(?:g1-)?free-tier$/i.test(String(subscriptionTier || '').trim());
+    const isFreeTier = /^(?:(?:g1-)?free-tier|free)$/i.test(String(subscriptionTier || '').trim());
     let summaryRes = { ok: false, status: 0, data: null, text: '' };
     if (!isFreeTier || !availablePayload) {
       summaryRes = await postCloudCodeSingle(
@@ -451,6 +567,7 @@ export async function refreshAccountQuota(accountId, opts = {}) {
 
     return {
       effectiveProjectId,
+      tierInfo,
       availablePayload,
       modelsRes,
       summaryRes,
@@ -487,7 +604,7 @@ export async function refreshAccountQuota(accountId, opts = {}) {
     return { id: safeId, status: 'skipped', reason: fetched.explicitDenial };
   }
 
-  const { effectiveProjectId, availablePayload, modelsRes, summaryRes } = fetched;
+  const { effectiveProjectId, tierInfo, availablePayload, modelsRes, summaryRes } = fetched;
   const rawSummary = summaryRes?.ok ? (summaryRes.data?.quotaSummary ?? summaryRes.data) : null;
   const hasSummary = Boolean(
     rawSummary && (Array.isArray(rawSummary.groups) || Array.isArray(rawSummary.buckets))
@@ -512,6 +629,14 @@ export async function refreshAccountQuota(accountId, opts = {}) {
     customSource: 'desktop',
     email,
     projectId: effectiveProjectId || null,
+    ...(tierInfo
+      ? {
+          tier: tierInfo.tier,
+          tierId: tierInfo.tierId,
+          tierName: tierInfo.tierName,
+          subscriptionTier: tierInfo.tierId || tierInfo.tier,
+        }
+      : {}),
     updatedAt: Math.floor(writeNowMs),
     payload: mergedPayload,
   };
@@ -619,5 +744,173 @@ export function refreshAllQuotasLive(opts = {}) {
     }
   });
   liveRefreshInFlight = task;
+  return task;
+}
+
+function isTierEntryFresh(entry, nowMs, tierTtlMs, unresolvedTtlMs) {
+  if (!entry || typeof entry !== 'object') return false;
+  const refMs = entry.tier ? (entry.updatedAtMs || entry.checkedAtMs || 0) : (entry.checkedAtMs || 0);
+  if (refMs <= 0) return false;
+  const age = nowMs - refMs;
+  const ttl = entry.tier ? tierTtlMs : unresolvedTtlMs;
+  return age >= 0 && age < ttl;
+}
+
+async function executeSyncAccountTiers(opts = {}) {
+  const startedAt = Date.now();
+  const paths = resolvePaths(opts);
+  const { rows, indexCurrentId } = readSqliteSummaries(paths.sqlitePath);
+  if (!rows.length) {
+    return {
+      ok: true,
+      updatedCount: 0,
+      changedCount: 0,
+      cachedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      totalCount: 0,
+      elapsedMs: Date.now() - startedAt,
+    };
+  }
+
+  const verified = getVerifiedTiers(opts);
+  const nowMs = typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now();
+  const tierTtlMs =
+    opts.force === true
+      ? 0
+      : Number.isFinite(opts.tierTtlMs)
+        ? Math.max(0, opts.tierTtlMs)
+        : DEFAULT_TIER_TTL_MS;
+  const unresolvedTtlMs =
+    opts.force === true
+      ? 0
+      : Number.isFinite(opts.unresolvedTtlMs)
+        ? Math.max(0, opts.unresolvedTtlMs)
+        : DEFAULT_UNRESOLVED_TIER_TTL_MS;
+  const interAccountDelayMs = Number.isFinite(opts.interAccountDelayMs)
+    ? Math.max(0, opts.interAccountDelayMs)
+    : DEFAULT_INTER_ACCOUNT_DELAY_MS;
+  const sleepFn = opts.sleepFn || defaultSleep;
+
+  let priorityId = typeof opts.activeId === 'string' && opts.activeId ? opts.activeId : indexCurrentId;
+  if (!priorityId) {
+    try {
+      const listed = await listAccounts({ ...opts, nowMs });
+      priorityId = listed.activeId || null;
+    } catch {}
+  }
+
+  const orderedRows = [...rows];
+  if (priorityId) {
+    const idx = orderedRows.findIndex((r) => String(r.account_id) === priorityId);
+    if (idx > 0) {
+      const [activeRow] = orderedRows.splice(idx, 1);
+      orderedRows.unshift(activeRow);
+    }
+  }
+
+  const profile = resolveClientProfile();
+  let updatedCount = 0;
+  let changedCount = 0;
+  let cachedCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+  let networkCallsMade = 0;
+
+  for (const row of orderedRows) {
+    const safeId = String(row.account_id ?? '').trim();
+    if (!isSafeAccountId(safeId)) {
+      skippedCount += 1;
+      continue;
+    }
+    const prevEntry = verified[safeId] || null;
+    const checkNowMs = typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now();
+    if (isTierEntryFresh(prevEntry, checkNowMs, tierTtlMs, unresolvedTtlMs)) {
+      cachedCount += 1;
+      continue;
+    }
+
+    const accPath = path.join(paths.accountsDir, `${safeId}.json`);
+    if (!fs.existsSync(accPath)) {
+      skippedCount += 1;
+      continue;
+    }
+    let account;
+    try {
+      ({ account } = readAccountRecord(safeId, opts));
+    } catch {
+      failedCount += 1;
+      continue;
+    }
+    if (!account || account.disabled || account.quota?.is_forbidden === true) {
+      skippedCount += 1;
+      continue;
+    }
+
+    if (interAccountDelayMs > 0 && networkCallsMade > 0) {
+      await sleepFn(interAccountDelayMs);
+    }
+    networkCallsMade += 1;
+
+    try {
+      const res = await fetchLoadCodeAssistWithRetry(safeId, account, profile, opts);
+      if (res.rateLimited) {
+        failedCount += 1;
+        break;
+      }
+      if (!res.setup) {
+        failedCount += 1;
+        continue;
+      }
+      const prevTier = prevEntry?.tier || null;
+      persistLoadCodeAssistTier(safeId, res.setup, res.tierInfo, opts);
+      if (res.tierInfo?.tier) {
+        updatedCount += 1;
+        const changed = prevTier !== res.tierInfo.tier;
+        if (changed) changedCount += 1;
+        if (typeof opts.onTierUpdated === 'function') {
+          try {
+            await opts.onTierUpdated({
+              accountId: safeId,
+              isActive: safeId === priorityId,
+              tier: res.tierInfo.tier,
+              tierId: res.tierInfo.tierId,
+              changed,
+            });
+          } catch {}
+        }
+      } else {
+        skippedCount += 1;
+      }
+    } catch {
+      failedCount += 1;
+    }
+  }
+
+  return {
+    ok: failedCount === 0 || updatedCount > 0 || cachedCount > 0,
+    updatedCount,
+    changedCount,
+    cachedCount,
+    skippedCount,
+    failedCount,
+    totalCount: rows.length,
+    elapsedMs: Date.now() - startedAt,
+  };
+}
+
+export function syncAccountTiers(opts = {}) {
+  if (opts.singleFlight === false) {
+    return executeSyncAccountTiers(opts);
+  }
+  if (tierSyncInFlight) {
+    return tierSyncInFlight;
+  }
+  const task = executeSyncAccountTiers(opts).finally(() => {
+    if (tierSyncInFlight === task) {
+      tierSyncInFlight = null;
+    }
+  });
+  tierSyncInFlight = task;
   return task;
 }

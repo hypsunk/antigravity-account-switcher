@@ -15,10 +15,29 @@ const TIER_MAP = new Map([
   ['g1-pro-tier', 'PRO'],
   ['pro-tier', 'PRO'],
   ['g1-ultra-tier', 'ULTRA'],
+  ['g1-ultra-lite-tier', 'ULTRA'],
   ['ultra-tier', 'ULTRA'],
+  ['ultra-lite-tier', 'ULTRA'],
+  ['g1-plus-tier', 'PLUS'],
+  ['plus-tier', 'PLUS'],
   ['g1-free-tier', 'FREE'],
   ['free-tier', 'FREE'],
+  ['g1-team-tier', 'TEAM'],
+  ['team-tier', 'TEAM'],
+  ['g1-enterprise-tier', 'TEAM'],
+  ['enterprise-tier', 'TEAM'],
   ['standard-tier', 'STANDARD'],
+]);
+
+const GENERIC_TIER_NAMES = new Set([
+  'antigravity',
+  'google ai',
+  'unknown',
+  'none',
+  'null',
+  'undefined',
+  'n/a',
+  '-',
 ]);
 
 /**
@@ -75,6 +94,9 @@ export function resolvePaths(opts = {}) {
     hiddenFile: opts.hiddenFile
       ? path.resolve(opts.hiddenFile)
       : path.join(configDir, 'antigravity-account-switcher-hidden.json'),
+    tiersFile: opts.tiersFile
+      ? path.resolve(opts.tiersFile)
+      : path.join(configDir, 'antigravity-account-switcher-tiers.json'),
     configFile: opts.configFile
       ? path.resolve(opts.configFile)
       : path.join(configDir, 'antigravity-account-switcher-config.json'),
@@ -536,6 +558,122 @@ export function setAccountHidden(accountId, hidden, opts = {}) {
   return { accountId: safeId, hidden, hiddenIds: next };
 }
 
+function sanitizeTierMeta(value, maxLen = 64) {
+  if (typeof value !== 'string') return null;
+  const cleaned = redactSecrets(value)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+  if (!cleaned || cleaned.includes('[redacted-')) return null;
+  return cleaned;
+}
+
+export function getVerifiedTiers(opts = {}) {
+  const { tiersFile } = resolvePaths(opts);
+  const raw = readJsonObjectSafe(tiersFile);
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isSafeAccountId(k) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const tier =
+      formatTier(v.tier) || formatTier(v.tierId) || formatTier(v.tierName) || null;
+    const updatedAtMs = Number.isFinite(Number(v.updatedAtMs)) && Number(v.updatedAtMs) > 0
+      ? Math.floor(Number(v.updatedAtMs))
+      : 0;
+    const checkedAtMs = Number.isFinite(Number(v.checkedAtMs)) && Number(v.checkedAtMs) > 0
+      ? Math.floor(Number(v.checkedAtMs))
+      : updatedAtMs;
+    if (!tier && checkedAtMs <= 0) continue;
+    out[k] = {
+      tier,
+      tierId: sanitizeTierMeta(v.tierId),
+      tierName: sanitizeTierMeta(v.tierName),
+      source: sanitizeTierMeta(v.source, 32) || 'loadCodeAssist',
+      ineligible: Boolean(v.ineligible),
+      updatedAtMs,
+      checkedAtMs,
+    };
+  }
+  return out;
+}
+
+export function mergeVerifiedTiers(updates, opts = {}) {
+  if (!updates || typeof updates !== 'object') return getVerifiedTiers(opts);
+  const entries = Array.isArray(updates) ? updates : Object.entries(updates);
+  if (entries.length === 0) return getVerifiedTiers(opts);
+  const { tiersFile } = resolvePaths(opts);
+  const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? Math.floor(opts.nowMs) : Date.now();
+  const current = getVerifiedTiers(opts);
+  const next = { ...current };
+  let dirty = false;
+
+  for (const pair of entries) {
+    const [rawId, info] = Array.isArray(pair) ? pair : [pair?.accountId, pair];
+    if (!isSafeAccountId(rawId) || !info || typeof info !== 'object') continue;
+    const id = String(rawId).trim();
+    const prev = next[id] || null;
+    const resolvedTier =
+      formatTier(info.tier) || formatTier(info.tierId) || formatTier(info.tierName) || null;
+    const checkedAtMs =
+      Number.isFinite(Number(info.checkedAtMs)) && Number(info.checkedAtMs) > 0
+        ? Math.floor(Number(info.checkedAtMs))
+        : nowMs;
+    const source = sanitizeTierMeta(info.source, 32) || prev?.source || 'loadCodeAssist';
+
+    let record;
+    if (resolvedTier) {
+      const tierId = sanitizeTierMeta(info.tierId) || null;
+      const tierName = sanitizeTierMeta(info.tierName) || null;
+      const updatedAtMs =
+        Number.isFinite(Number(info.updatedAtMs)) && Number(info.updatedAtMs) > 0
+          ? Math.floor(Number(info.updatedAtMs))
+          : checkedAtMs;
+      record = {
+        tier: resolvedTier,
+        tierId,
+        tierName,
+        source,
+        ineligible: false,
+        updatedAtMs,
+        checkedAtMs,
+      };
+    } else {
+      record = {
+        tier: prev?.tier || null,
+        tierId: prev?.tierId || null,
+        tierName: prev?.tierName || null,
+        source,
+        ineligible: Boolean(info.ineligible),
+        updatedAtMs: prev?.updatedAtMs || 0,
+        checkedAtMs,
+      };
+    }
+
+    if (
+      !prev ||
+      prev.tier !== record.tier ||
+      prev.tierId !== record.tierId ||
+      prev.tierName !== record.tierName ||
+      prev.ineligible !== record.ineligible ||
+      prev.updatedAtMs !== record.updatedAtMs ||
+      prev.checkedAtMs !== record.checkedAtMs
+    ) {
+      next[id] = record;
+      dirty = true;
+    }
+  }
+
+  if (dirty) {
+    atomicWriteFile(tiersFile, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+  }
+  return next;
+}
+
+export function setVerifiedTier(accountId, tierInfo, opts = {}) {
+  const safeId = assertSafeAccountId(accountId);
+  return mergeVerifiedTiers([[safeId, tierInfo || {}]], opts);
+}
+
 function quotaSortRank(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : -1;
 }
@@ -690,6 +828,7 @@ export function parseQuotaFromCache(email, opts = {}) {
     reset5hAtMs: null,
     resetWeeklyAtMs: null,
     updatedAtMs: 0,
+    tier: null,
   };
   const normalized = normalizeEmailForHash(email);
   if (!normalized) return empty;
@@ -703,6 +842,13 @@ export function parseQuotaFromCache(email, opts = {}) {
   } catch {
     return empty;
   }
+
+  const cachedTier =
+    formatTier(data?.tierId) ||
+    formatTier(data?.subscriptionTier) ||
+    formatTier(data?.tier) ||
+    formatTier(data?.tierName) ||
+    null;
 
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   const rawUpdated = Number(data?.updatedAt) || 0;
@@ -764,7 +910,7 @@ export function parseQuotaFromCache(email, opts = {}) {
     }
   }
 
-  if (!bucket5h && !bucketWeekly) return empty;
+  if (!bucket5h && !bucketWeekly) return { ...empty, updatedAtMs, tier: cachedTier };
 
   const reset5hAtMs = parseTimestampMs(bucket5h?.resetTime ?? bucket5h?.reset_time);
   const resetWeeklyAtMs = parseTimestampMs(bucketWeekly?.resetTime ?? bucketWeekly?.reset_time);
@@ -777,6 +923,7 @@ export function parseQuotaFromCache(email, opts = {}) {
     reset5hAtMs,
     resetWeeklyAtMs,
     updatedAtMs,
+    tier: cachedTier,
   };
 }
 
@@ -836,12 +983,49 @@ function readCliStatusSnapshot(usageMonitorDataDir) {
   }
 }
 
-function formatTier(rawTier) {
+function matchKnownTier(low) {
+  if (!low || GENERIC_TIER_NAMES.has(low)) return null;
+  if (TIER_MAP.has(low)) return TIER_MAP.get(low);
+  if (/\bultra\b|g\d+-ultra|ultra[-_]?(?:tier|lite)/i.test(low)) return 'ULTRA';
+  if (/\b(?:team|enterprise|workspace)\b|-(?:team|enterprise|workspace)(?:-|$)/i.test(low)) return 'TEAM';
+  if (/\bpro\b|g\d+-pro|pro[-_]?tier/i.test(low)) return 'PRO';
+  if (/\bplus\b|g\d+-plus|plus[-_]?tier/i.test(low)) return 'PLUS';
+  if (/\b(?:free|starter)\b|g\d+-free|free[-_]?tier/i.test(low)) return 'FREE';
+  if (/\bstandard\b|standard[-_]?tier/i.test(low)) return 'STANDARD';
+  return null;
+}
+
+export function formatTier(rawTier) {
   if (!rawTier || typeof rawTier !== 'string') return null;
   const low = rawTier.trim().toLowerCase();
-  if (!low) return null;
-  if (TIER_MAP.has(low)) return TIER_MAP.get(low);
-  return low.replace(/^g1-/, '').replace(/-tier$/, '').toUpperCase() || null;
+  if (!low || GENERIC_TIER_NAMES.has(low)) return null;
+  const known = matchKnownTier(low);
+  if (known) return known;
+  const cleaned = low.replace(/^g\d+-/, '').replace(/-tier$/, '').trim().toUpperCase().slice(0, 10);
+  return cleaned && !GENERIC_TIER_NAMES.has(cleaned.toLowerCase()) ? cleaned : null;
+}
+
+export function extractTierFromLoadCodeAssist(setup) {
+  if (!setup || typeof setup !== 'object') return null;
+  const candidates = [setup.paidTier, setup.userTier, setup.currentTier];
+  for (const obj of candidates) {
+    if (!obj || typeof obj !== 'object') continue;
+    const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const rawName = typeof obj.name === 'string' ? obj.name.trim() : '';
+    const tier =
+      matchKnownTier(rawId.toLowerCase()) ||
+      matchKnownTier(rawName.toLowerCase()) ||
+      formatTier(rawId) ||
+      formatTier(rawName);
+    if (tier) {
+      return {
+        tier,
+        tierId: rawId || null,
+        tierName: rawName || null,
+      };
+    }
+  }
+  return null;
 }
 
 function extractEmailFromJwt(jwt) {
@@ -1049,6 +1233,7 @@ export async function listAccounts(opts = {}) {
   const labels = getLabels(opts);
   const savedOrder = getAccountOrder(opts);
   const hiddenSet = new Set(getHiddenAccounts(opts));
+  const verifiedTiers = getVerifiedTiers(opts);
   const config = getConfig(opts);
   const { rows, indexCurrentId } = readSqliteSummaries(paths.sqlitePath);
 
@@ -1148,7 +1333,8 @@ export async function listAccounts(opts = {}) {
           const rawEnv = JSON.parse(fs.readFileSync(accPath, 'utf8'));
           const dec = decryptAccountEnvelope(rawEnv, keyBuf);
           if (typeof dec.disabled === 'boolean') disabled = dec.disabled;
-          const decTier = formatTier(dec?.quota?.subscription_tier || dec?.quota?.tier_id);
+          const decTier =
+            formatTier(dec?.quota?.tier_id) || formatTier(dec?.quota?.subscription_tier);
           if (decTier) tier = decTier;
           if (Number.isFinite(Number(dec.last_used)) && Number(dec.last_used) > 0) {
             lastUsed = Number(dec.last_used);
@@ -1166,6 +1352,14 @@ export async function listAccounts(opts = {}) {
           // Ignore decrypt error for individual item so UI stays resilient
         }
       }
+    }
+
+    if (cacheQuota.tier) {
+      tier = cacheQuota.tier;
+    }
+    const verifiedTier = verifiedTiers[id];
+    if (verifiedTier?.tier) {
+      tier = verifiedTier.tier;
     }
 
     if (!matchedByEmailId && credEmailHash && emailHash === credEmailHash) {

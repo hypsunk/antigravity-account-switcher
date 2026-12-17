@@ -18,7 +18,7 @@ import {
   setLabel,
 } from './cockpit-store.mjs';
 import { switchAccountNative } from './native-switcher.mjs';
-import { refreshAllQuotasLive } from './quota-refresher.mjs';
+import { refreshAllQuotasLive, syncAccountTiers } from './quota-refresher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -459,6 +459,8 @@ export class AccountSwitcherDaemon {
     this._lastWatchSig = '';
     this._initialBackendSig = '';
     this._backendReloadTriggered = false;
+    this._tierSyncInFlight = false;
+    this._lastTierCheckAttemptMs = 0;
   }
 
   _computeBackendFilesSignature() {
@@ -488,6 +490,7 @@ export class AccountSwitcherDaemon {
       paths.labelsFile,
       paths.orderFile,
       paths.hiddenFile,
+      paths.tiersFile,
       paths.currentAccountPath,
       paths.cacheDir,
     ];
@@ -525,6 +528,52 @@ export class AccountSwitcherDaemon {
       const data = await listAccounts(this.opts.storeOpts || {});
       await this._broadcastAccountUpdate(null, { ok: true, ...data });
     } catch {}
+  }
+
+  async _maybeSyncTiersInBackground(forceCheck = false) {
+    if (
+      !this.running ||
+      this.opts.autoSyncTiers === false ||
+      this._tierSyncInFlight ||
+      this.sessions.size === 0
+    ) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (!forceCheck && nowMs - this._lastTierCheckAttemptMs < 60000) {
+      return;
+    }
+    this._lastTierCheckAttemptMs = nowMs;
+    this._tierSyncInFlight = true;
+    try {
+      const storeOpts = this.opts.storeOpts || {};
+      const activeList = await listAccounts(storeOpts).catch(() => null);
+      const res = await syncAccountTiers({
+        ...storeOpts,
+        ...(this.opts.tierSyncOpts || {}),
+        activeId: activeList?.activeId || null,
+        onTierUpdated: async ({ isActive, changed }) => {
+          if (!isActive || !changed || !this.running || this.sessions.size === 0) return;
+          try {
+            if (this._lastWatchSig) {
+              this._lastWatchSig = this._computeWatchFilesSignature();
+            }
+            const data = await listAccounts(storeOpts);
+            await this._broadcastAccountUpdate(null, { ok: true, ...data });
+          } catch {}
+        },
+      });
+      if (res?.changedCount > 0 && this.running && this.sessions.size > 0) {
+        if (this._lastWatchSig) {
+          this._lastWatchSig = this._computeWatchFilesSignature();
+        }
+        const data = await listAccounts(storeOpts);
+        await this._broadcastAccountUpdate(null, { ok: true, ...data });
+      }
+    } catch {
+    } finally {
+      this._tierSyncInFlight = false;
+    }
   }
 
   _notifyRpcWaiters() {
@@ -894,12 +943,19 @@ export class AccountSwitcherDaemon {
     this._backendReloadTriggered = false;
     console.error(`[account-switcher] daemon started (poll=${this.pollMs}ms)`);
     await this.syncOnce();
+    if (this.sessions.size > 0) {
+      void this._maybeSyncTiersInBackground(true);
+    }
     this._pollTimer = setInterval(() => {
       if (!this.running || this._tickInFlight) return;
       this._tickInFlight = true;
       void (async () => {
         try {
+          const prevSessions = this.sessions.size;
           await this.syncOnce();
+          if (this.sessions.size > 0) {
+            void this._maybeSyncTiersInBackground(prevSessions === 0);
+          }
           await this._pushUpdatesIfFilesChanged();
           if (
             !this._backendReloadTriggered &&
@@ -948,7 +1004,7 @@ async function cliMain() {
   };
   daemon = new AccountSwitcherDaemon(
     once
-      ? {}
+      ? { autoSyncTiers: false }
       : {
           onBackendChanged: () => {
             console.error('[account-switcher] backend changed on disk, exiting for sidecar reload');

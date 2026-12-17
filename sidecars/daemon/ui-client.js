@@ -339,11 +339,14 @@
   function formatTier(tier) {
     if (!tier || typeof tier !== 'string') return '';
     const t = tier.trim();
-    if (!t) return '';
-    if (/ultra/i.test(t)) return 'ULTRA';
-    if (/pro/i.test(t)) return 'PRO';
-    if (/team|enterprise/i.test(t)) return 'TEAM';
-    if (/free/i.test(t)) return 'FREE';
+    const low = t.toLowerCase();
+    if (!low || /^(?:antigravity|google\s*ai|unknown|none|null|undefined|n\/a|-)$/.test(low)) return '';
+    if (/\bultra\b|g\d+-ultra|ultra[-_]?(?:tier|lite)/i.test(low)) return 'ULTRA';
+    if (/\b(?:team|enterprise|workspace)\b|-(?:team|enterprise|workspace)(?:-|$)/i.test(low)) return 'TEAM';
+    if (/\bpro\b|g\d+-pro|pro[-_]?tier/i.test(low)) return 'PRO';
+    if (/\bplus\b|g\d+-plus|plus[-_]?tier/i.test(low)) return 'PLUS';
+    if (/\b(?:free|starter)\b|g\d+-free|free[-_]?tier/i.test(low)) return 'FREE';
+    if (/\bstandard\b|standard[-_]?tier/i.test(low)) return 'STANDARD';
     return t.replace(/^g\d+-/i, '').replace(/-tier$/i, '').toUpperCase().slice(0, 10);
   }
 
@@ -741,7 +744,7 @@
       pSig = `${state.hasCustomOrder ? '1' : '0'}|${state.showHidden ? '1' : '0'}|` + ordered
         .map((a) => {
           const e = getEffectiveQuota(a, nowMs);
-          return `${a.id}:${a.hidden ? 'H' : 'V'}:${e.quota5h ?? ''}:${e.quotaWeekly ?? ''}:${e.reset5h || ''}:${e.resetWeekly || ''}`;
+          return `${a.id}:${a.tier || ''}:${a.hidden ? 'H' : 'V'}:${e.quota5h ?? ''}:${e.quotaWeekly ?? ''}:${e.reset5h || ''}:${e.resetWeekly || ''}`;
         })
         .join(';');
     }
@@ -903,9 +906,38 @@
       display: none !important;
     }
 
-    [${FOOTER_ATTR}="1"] .ag-as-seg-trigger:hover .ag-as-footer-tier,
-    [${FOOTER_ATTR}="1"] .ag-as-seg-trigger[aria-expanded="true"] .ag-as-footer-tier {
+    [${FOOTER_ATTR}="1"] .ag-as-seg-trigger:hover .ag-as-footer-tier:not([data-tier="ULTRA"]):not([data-tier="PRO"]):not([data-tier="TEAM"]),
+    [${FOOTER_ATTR}="1"] .ag-as-seg-trigger[aria-expanded="true"] .ag-as-footer-tier:not([data-tier="ULTRA"]):not([data-tier="PRO"]):not([data-tier="TEAM"]) {
       color: var(--secondary-foreground, #C4C4CE);
+    }
+
+    [${FOOTER_ATTR}="1"] .ag-as-footer-tier[data-tier="ULTRA"],
+    #${POPOVER_ID} .ag-as-tier-badge[data-tier="ULTRA"] {
+      background: color-mix(in srgb, #d97706 16%, transparent);
+      color: color-mix(in srgb, #d97706 68%, var(--foreground, #F2F2F5));
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, #d97706 34%, transparent);
+      font-weight: 700;
+    }
+
+    [${FOOTER_ATTR}="1"] .ag-as-footer-tier[data-tier="PRO"],
+    #${POPOVER_ID} .ag-as-tier-badge[data-tier="PRO"] {
+      background: color-mix(in srgb, var(--primary, #669DF6) 13%, transparent);
+      color: color-mix(in srgb, var(--primary, #669DF6) 72%, var(--foreground, #F2F2F5));
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary, #669DF6) 24%, transparent);
+    }
+
+    [${FOOTER_ATTR}="1"] .ag-as-footer-tier[data-tier="TEAM"],
+    #${POPOVER_ID} .ag-as-tier-badge[data-tier="TEAM"] {
+      background: color-mix(in srgb, #8b5cf6 14%, transparent);
+      color: color-mix(in srgb, #8b5cf6 68%, var(--foreground, #F2F2F5));
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, #8b5cf6 26%, transparent);
+    }
+
+    [${FOOTER_ATTR}="1"] .ag-as-footer-tier[data-tier="FREE"],
+    #${POPOVER_ID} .ag-as-tier-badge[data-tier="FREE"] {
+      background: var(--_sv, var(--sidebar-muted, rgba(128, 128, 140, 0.12)));
+      color: var(--muted-foreground, #8E91A1);
+      opacity: 0.84;
     }
 
     [${FOOTER_ATTR}="1"] .ag-as-seg-quota {
@@ -3158,7 +3190,7 @@
 
         const tierText = formatTier(acc.tier);
         if (tierText) {
-          const tierBadge = createEl('span', 'ag-as-tier-badge');
+          const tierBadge = createEl('span', 'ag-as-tier-badge', { 'data-tier': tierText });
           tierBadge.textContent = tierText;
           nameCell.appendChild(tierBadge);
         }

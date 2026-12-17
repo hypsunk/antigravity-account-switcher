@@ -12,10 +12,13 @@ import {
   compareAccountsByQuota,
   decryptAccountEnvelope,
   encryptAccountEnvelope,
+  extractTierFromLoadCodeAssist,
+  formatTier,
   getAccountOrder,
   getConfig,
   getHiddenAccounts,
   getLabels,
+  getVerifiedTiers,
   listAccounts,
   loadStorageKey,
   parseQuotaFromCache,
@@ -29,6 +32,7 @@ import {
   setConfig,
   setHiddenAccounts,
   setLabel,
+  setVerifiedTier,
   sha256Hex,
   sortAccountsByDefaultQuota,
   writeAccountRecord,
@@ -54,7 +58,7 @@ import {
   handleRpcRequest,
   isEligibleTarget,
 } from '../sidecars/daemon/main.mjs';
-import { refreshAllQuotasLive } from '../sidecars/daemon/quota-refresher.mjs';
+import { refreshAllQuotasLive, syncAccountTiers } from '../sidecars/daemon/quota-refresher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -156,6 +160,7 @@ function createTempCockpitFixture(tmpRoot) {
     labelsFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-labels.json'),
     orderFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-order.json'),
     hiddenFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-hidden.json'),
+    tiersFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-tiers.json'),
     configFile: path.join(geminiDir, 'config', 'antigravity-account-switcher-config.json'),
   };
 
@@ -302,8 +307,26 @@ async function main() {
       });
       const realActive = realRes.accounts.find((a) => a.isCurrent);
       assert.ok(realActive, 'No active account detected in real listAccounts()');
-      assert.equal(realActive.quota5h, expected5h, `5h mismatch: got ${realActive.quota5h}, expected ${expected5h}`);
-      assert.equal(realActive.quotaWeekly, expected7d, `7d mismatch: got ${realActive.quotaWeekly}, expected ${expected7d}`);
+      const snapNowMs = Date.now();
+      const snapDataMs = Number(liveSnap?.quotas?.meta?.fetchedAtMs) || Number(liveSnap?.updatedAtMs) || 0;
+      const snapIsFresh =
+        liveSnap?.quotas?.meta?.hasOfficialData !== false &&
+        liveSnap?.quotas?.meta?.isStale !== true &&
+        snapDataMs > 0 &&
+        snapNowMs - snapDataMs <= 30 * 60 * 1000;
+      if (snapIsFresh) {
+        assert.equal(realActive.quota5h, expected5h, `5h mismatch: got ${realActive.quota5h}, expected ${expected5h}`);
+        assert.equal(realActive.quotaWeekly, expected7d, `7d mismatch: got ${realActive.quotaWeekly}, expected ${expected7d}`);
+      } else {
+        assert.ok(
+          realActive.quota5h === null || (typeof realActive.quota5h === 'number' && realActive.quota5h >= 0 && realActive.quota5h <= 100),
+          `Invalid active 5h quota when snapshot stale: ${realActive.quota5h}`
+        );
+        assert.ok(
+          realActive.quotaWeekly === null || (typeof realActive.quotaWeekly === 'number' && realActive.quotaWeekly >= 0 && realActive.quotaWeekly <= 100),
+          `Invalid active 7d quota when snapshot stale: ${realActive.quotaWeekly}`
+        );
+      }
 
       // B) Isolated fixture: integer truncation + history vs cache timestamp merge + snapshot override
       const { storeOpts, acc1, acc2, nowSec } = createTempCockpitFixture(path.join(tmpRoot, 'quota-fixture'));
@@ -583,6 +606,8 @@ async function main() {
       assert.ok(uiSrc.includes('prevScrollTop') && uiSrc.includes('listEl.scrollTop = prevScrollTop'), 'Missing popover list scrollTop preservation across re-renders');
       assert.ok(uiSrc.includes('ag-as-q-tag') && uiSrc.includes("'5h'") && uiSrc.includes("'7d'"), 'Missing tiny 5h/7d tags');
       assert.ok(uiSrc.includes('ag-as-footer-tier'), 'Missing footer tier badge (.ag-as-footer-tier)');
+      assert.ok(uiSrc.includes('[data-tier="ULTRA"]') && uiSrc.includes('[data-tier="PRO"]') && uiSrc.includes('[data-tier="FREE"]'), 'Missing distinct ULTRA/PRO/FREE tier badge styles');
+      assert.ok(uiSrc.includes("'data-tier': tierText"), 'Popover tier badge missing data-tier attribute');
       assert.ok(uiSrc.includes('container-type: normal !important'), 'Missing container-type: normal !important on settings button');
       assert.ok(uiSrc.includes('state.isSwitching = false'), 'Missing state.isSwitching = false reset');
       assert.ok(uiSrc.includes('__agAccountSwitcherOnUpdate'), 'Missing live push handler');
@@ -1391,6 +1416,8 @@ $obj = @{
 
       const resAlpha = rpcRes.accounts.find((a) => a.id === acc1.id);
       const resBeta = rpcRes.accounts.find((a) => a.id === acc2.id);
+      assert.equal(resAlpha.tier, 'PRO', 'Alpha paidTier g1-pro-tier must persist as PRO');
+      assert.equal(resBeta.tier, 'FREE', 'Beta paidTier free-tier must override stale stored g1-ultra-tier');
       assert.equal(resAlpha.quota5h, 0, 'Proto3 omitted remainingFraction with future resetTime must parse as 0%');
       assert.equal(resAlpha.quotaWeekly, 55, 'Expected alpha weekly 55%');
       assert.equal(resBeta.quota5h, 64, 'Expected FREE beta 5h 64% from models');
@@ -2556,6 +2583,149 @@ $obj = @{
 
       assert.ok(ranInteractive, 'No eligible live Antigravity host found for interactive hide/sort verification');
       return 'Default 5h->7d sort, row hide/unhide, header hidden toggle, all-hidden state & Oto reset verified live via CDP';
+    });
+
+    // 16. Authoritative tier resolution (ULTRA vs PRO vs FREE, loadCodeAssist persistence, Cockpit Tools immunity, syncAccountTiers TTL)
+    await runCheck('16. Authoritative tier resolution (ULTRA/PRO/FREE distinction, persistence & syncAccountTiers)', async () => {
+      assert.equal(formatTier('g1-ultra-tier'), 'ULTRA');
+      assert.equal(formatTier('g1-ultra-lite-tier'), 'ULTRA');
+      assert.equal(formatTier('Google AI Ultra'), 'ULTRA');
+      assert.equal(formatTier('Google AI Ultra (20x)'), 'ULTRA');
+      assert.equal(formatTier('g1-pro-tier'), 'PRO');
+      assert.equal(formatTier('Google AI Pro'), 'PRO');
+      assert.equal(formatTier('free-tier'), 'FREE');
+      assert.equal(formatTier('Antigravity Starter Quota'), 'FREE');
+      assert.equal(formatTier('enterprise-tier'), 'TEAM');
+      assert.equal(formatTier('Team Premium'), 'TEAM');
+      assert.equal(formatTier('standard-tier'), 'STANDARD');
+      assert.equal(formatTier('Antigravity'), null);
+
+      assert.equal(
+        extractTierFromLoadCodeAssist({
+          currentTier: { id: 'free-tier', name: 'Antigravity' },
+          paidTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+        })?.tier,
+        'ULTRA'
+      );
+      assert.equal(
+        extractTierFromLoadCodeAssist({
+          currentTier: { id: 'free-tier', name: 'Antigravity' },
+          paidTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
+        })?.tier,
+        'FREE'
+      );
+      assert.equal(
+        extractTierFromLoadCodeAssist({
+          allowedTiers: [{ id: 'standard-tier', name: 'Antigravity', isDefault: true }],
+          ineligibleTiers: [{ reasonCode: 'VALIDATION_REQUIRED' }],
+        }),
+        null
+      );
+
+      const tierDir = path.join(tmpRoot, 'tier-distinction');
+      const { storeOpts, acc1, acc2, nowSec } = createTempCockpitFixture(tierDir);
+      const nowMs = nowSec * 1000;
+
+      // Simulate Cockpit Tools queried_with_agy polluting an Ultra account with subscription_tier='g1-pro-tier'
+      const polluted = readAccountRecord(acc1.id, storeOpts).account;
+      polluted.quota = {
+        ...(polluted.quota || {}),
+        queried_with_agy: true,
+        subscription_tier: 'g1-pro-tier',
+        tier_id: 'g1-ultra-tier',
+      };
+      writeAccountRecord(acc1.id, polluted, storeOpts);
+      const tierIdWins = await listAccounts({ ...storeOpts, nowMs, skipCredRead: true });
+      assert.equal(
+        tierIdWins.accounts.find((a) => a.id === acc1.id)?.tier,
+        'ULTRA',
+        'tier_id must take precedence over polluted subscription_tier'
+      );
+
+      // Now clear tier_id to match real Cockpit Tools agy behavior (subscription_tier='g1-pro-tier', tier_id=null)
+      polluted.quota.tier_id = null;
+      writeAccountRecord(acc1.id, polluted, storeOpts);
+      const beforeSync = await listAccounts({ ...storeOpts, nowMs, skipCredRead: true });
+      assert.equal(beforeSync.accounts.find((a) => a.id === acc1.id)?.tier, 'PRO');
+
+      // Run syncAccountTiers: active account (acc1) must be checked first, resolve to ULTRA, and persist across Cockpit Tools writes
+      const callOrder = [];
+      let lcaCalls = 0;
+      const syncRes = await syncAccountTiers({
+        ...storeOpts,
+        activeId: acc1.id,
+        singleFlight: false,
+        interAccountDelayMs: 0,
+        nowFn: () => nowMs,
+        fetchFn: async (url, init = {}) => {
+          const u = String(url);
+          if (u.startsWith('https://oauth2.googleapis.com/token')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ access_token: 'ya29.beta-tier-ok', expires_in: 3600 }),
+            };
+          }
+          assert.ok(u.includes(':loadCodeAssist'), `syncAccountTiers must only call loadCodeAssist, saw ${u}`);
+          lcaCalls += 1;
+          const auth = String(init.headers?.Authorization || '');
+          const isAlpha = auth.includes('alpha');
+          callOrder.push(isAlpha ? acc1.id : acc2.id);
+          if (isAlpha) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  currentTier: { id: 'free-tier', name: 'Antigravity' },
+                  paidTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+                }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                allowedTiers: [{ id: 'standard-tier', name: 'Antigravity', isDefault: true }],
+                ineligibleTiers: [{ reasonCode: 'VALIDATION_REQUIRED' }],
+              }),
+          };
+        },
+      });
+      assert.equal(syncRes.ok, true);
+      assert.deepEqual(callOrder, [acc1.id, acc2.id], 'Active account must be verified first');
+      assert.equal(syncRes.updatedCount, 1);
+      assert.equal(syncRes.changedCount, 1);
+      assert.equal(syncRes.skippedCount, 1, 'Ineligible account without tier must be skipped without error');
+
+      const afterSync = await listAccounts({ ...storeOpts, nowMs, skipCredRead: true });
+      assert.equal(afterSync.accounts.find((a) => a.id === acc1.id)?.tier, 'ULTRA', 'Verified loadCodeAssist ULTRA must override Cockpit Tools g1-pro-tier');
+      assert.equal(afterSync.accounts.find((a) => a.id === acc2.id)?.tier, 'ULTRA', 'Ineligible loadCodeAssist must preserve existing fallback tier');
+
+      // Second syncAccountTiers within TTL must make 0 network calls (both verified & unresolved cached)
+      const callsBefore = lcaCalls;
+      const cachedSync = await syncAccountTiers({
+        ...storeOpts,
+        activeId: acc1.id,
+        singleFlight: false,
+        interAccountDelayMs: 0,
+        nowFn: () => nowMs + 10 * 60 * 1000,
+        fetchFn: async () => {
+          lcaCalls += 1;
+          throw new Error('Unexpected network call within tier TTL');
+        },
+      });
+      assert.equal(lcaCalls, callsBefore, 'Second tier sync within TTL must make 0 API calls');
+      assert.equal(cachedSync.cachedCount, 2);
+
+      // Verify tiersFile contains zero emails or tokens and setVerifiedTier preserves previous tier on null update
+      const tiersRaw = fs.readFileSync(storeOpts.tiersFile, 'utf8');
+      assert.equal(tiersRaw.includes('@'), false, 'tiersFile leaked @');
+      setVerifiedTier(acc1.id, { tier: null, ineligible: true }, { ...storeOpts, nowMs: nowMs + 1000 });
+      assert.equal(getVerifiedTiers(storeOpts)[acc1.id]?.tier, 'ULTRA', 'Null tier check must never clobber previously verified ULTRA');
+
+      return 'ULTRA/PRO/FREE/TEAM normalization, tier_id precedence, loadCodeAssist override & 6h/1h TTL cache verified';
     });
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
